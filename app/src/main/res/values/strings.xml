@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Becoming</string>
+    <string name="legacy_becoming_title">Becoming (Read-Only Archive)</string>
+    <string name="acc_label">Becoming Feed Allowance Reminder</string>
+    <string name="acc_desc">Used only during user-started Study, Work, or Wind-down sessions to detect selected short-video feeds (Instagram Reels and YouTube Shorts), count your 2-minute feed allowance, and display a voluntary return-to-task choice. Private messages, passwords, and personal text are never read, stored, or uploaded.</string>
+</resources>

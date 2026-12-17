@@ -1,0 +1,13 @@
+.gradle/
+build/
+app/build/
+local.properties
+keystore.properties
+signing.properties
+*.apk
+*.aab
+*.idsig
+*.keystore
+*.jks
+.env
+!gradle/wrapper/gradle-wrapper.jar
