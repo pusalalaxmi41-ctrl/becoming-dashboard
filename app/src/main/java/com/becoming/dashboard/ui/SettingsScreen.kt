@@ -83,24 +83,52 @@ internal fun SettingsScreen(state: PlannerUiState, vm: PlannerViewModel, show: (
                     "Paired devices" -> {
                         Text(Build.MODEL, style = type.titleLarge)
                         Text(syncStatus)
-                        Hint(if (online) "Internet available" else "No validated internet connection")
+                        Hint(if (online) "Connected to Supabase Cloud" else "No validated internet connection")
                         Hint("Pending changes · ${state.pendingOutboxCount}   Conflicts · ${state.conflicts.size}")
                         Hint(prefs?.lastSyncEpochMs?.let { "Last sync · " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it)) }
                             ?: "No successful sync recorded")
-                        if (!vm.cloudConfigured) Hint("Pairing is unavailable until cloud sync is configured.")
-                        if (vm.cloudConfigured) Hint("Incoming changes are not yet applied on this device.")
-                        if (device != null) {
-                            Text(if (vm.hasCredentials) "Paired with $device" else "Unverified device · $device")
-                            Hint("Automatic joining of shared sessions is unavailable.")
-                            Primary("Sync now", online && vm.cloudConfigured && vm.hasCredentials) { vm.runManualSync() }
+                        HorizontalDivider()
+                        val activeEmail = vm.signedInEmail
+                        if (vm.isSignedIn && !activeEmail.isNullOrBlank()) {
+                            Text("Signed in · $activeEmail")
+                            Primary("Sync now", online && vm.cloudConfigured) { vm.runManualSync() }
+                            TextButton({ vm.signOutCloudAccount() }) { Text("Sign out") }
+                        } else {
+                            var email by rememberSaveable { mutableStateOf("") }
+                            var password by rememberSaveable { mutableStateOf("") }
+                            Text("Cloud Account (Optional Sync)")
+                            Hint("Create an account or sign in to back up and sync across devices.")
+                            OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Email") }, singleLine = true)
+                            OutlinedTextField(
+                                password,
+                                { password = it },
+                                Modifier.fillMaxWidth(),
+                                label = { Text("Password (6+ chars)") },
+                                singleLine = true,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    { vm.signInCloudAccount(email, password) },
+                                    enabled = online && email.isNotBlank() && password.isNotBlank()
+                                ) { Text("Sign in") }
+                                OutlinedButton(
+                                    { vm.signUpCloudAccount(email, password) },
+                                    enabled = online && email.isNotBlank() && password.length >= 6
+                                ) { Text("Create account") }
+                            }
+                        }
+                        HorizontalDivider()
+                        if (device != null && vm.hasCredentials) {
+                            Text("Registered device · $device")
                             TextButton(vm::removePairedDevice) { Text("Remove device") }
                         } else {
-                            Primary("Pair a device", online && vm.cloudConfigured) { vm.beginDevicePairing(Build.MODEL) }
+                            Primary("Pair a device", online && vm.cloudConfigured && vm.isSignedIn) { vm.beginDevicePairing(Build.MODEL) }
                             state.activePairingChallenge?.let { ch ->
                                 var code by rememberSaveable { mutableStateOf("") }
                                 Text("Pairing code · ${ch.challengeCode}")
                                 OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), label = { Text("Companion code") })
-                                OutlinedButton({ vm.confirmDevicePairing(code, "Windows Laptop") }, enabled = online && code.isNotBlank()) {
+                                OutlinedButton({ vm.confirmDevicePairing(code, "Companion Device") }, enabled = online && code.isNotBlank()) {
                                     Text("Confirm pairing")
                                 }
                             }

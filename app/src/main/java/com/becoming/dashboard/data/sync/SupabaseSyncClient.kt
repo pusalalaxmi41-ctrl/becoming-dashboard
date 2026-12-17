@@ -1,12 +1,18 @@
 package com.becoming.dashboard.data.sync
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.becoming.dashboard.BuildConfig
+import com.becoming.dashboard.data.local.HabitDayCheckInEntity
+import com.becoming.dashboard.data.local.HabitEntity
+import com.becoming.dashboard.data.local.HabitScheduleEntity
 import com.becoming.dashboard.data.local.PlannerRepository
 import com.becoming.dashboard.data.local.SyncConflictEntity
+import com.becoming.dashboard.data.local.TaskDayEntryEntity
+import com.becoming.dashboard.data.local.TaskEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -34,9 +40,9 @@ data class PairingChallengeInfo(
 )
 
 /**
- * Keystore-protected credential store + versioned Supabase RPC client.
+ * Keystore-protected credential store + Supabase Auth & RPC sync client.
  * Syncs ONLY owner-approved tasks, habits, schedules, check-ins, focus sessions, and bedtime entries.
- * Journals, voice files, recovery snapshots, and accessibility observations NEVER enter sync!
+ * Private journals, voice files, and accessibility observations stay 100% local on the device.
  */
 class SupabaseSyncClient(
     private val context: Context,
@@ -64,47 +70,108 @@ class SupabaseSyncClient(
     fun getSupabaseAnonKey(): String =
         (prefs.getString("supabase_anon_key", null) ?: BuildConfig.SUPABASE_ANON_KEY).trim()
 
-    fun configureCloudEndpoint(supabaseUrl: String, anonKey: String) {
-        prefs.edit()
-            .putString("supabase_url", supabaseUrl.trim().trimEnd('/'))
-            .putString("supabase_anon_key", anonKey.trim())
-            .apply()
+    fun isSignedIn(): Boolean = !getUserJwt().isNullOrBlank()
+
+    fun getSignedInEmail(): String? = prefs.getString("user_email", null)?.takeIf { it.isNotBlank() }
+
+    private fun saveAuthTokens(accessToken: String, refreshToken: String?, email: String) {
+        val encAccess = runCatching { encryptWithKeystore(accessToken) }.getOrDefault(accessToken)
+        val editor = prefs.edit()
+            .putString("enc_user_jwt", encAccess)
+            .putString("user_email", email.trim())
+        if (!refreshToken.isNullOrBlank()) {
+            val encRefresh = runCatching { encryptWithKeystore(refreshToken) }.getOrDefault(refreshToken)
+            editor.putString("enc_refresh_token", encRefresh)
+        }
+        editor.apply()
+    }
+
+    private fun getUserJwt(): String? {
+        val enc = prefs.getString("enc_user_jwt", null) ?: prefs.getString("user_jwt", null) ?: return null
+        return if (enc.contains(":")) runCatching { decryptWithKeystore(enc) }.getOrNull() else enc
+    }
+
+    private fun getRefreshToken(): String? {
+        val enc = prefs.getString("enc_refresh_token", null) ?: return null
+        return if (enc.contains(":")) runCatching { decryptWithKeystore(enc) }.getOrNull() else enc
     }
 
     fun saveDeviceSecret(secretToken: String) {
-        val encrypted = encryptWithKeystore(secretToken)
+        val encrypted = runCatching { encryptWithKeystore(secretToken) }.getOrDefault(secretToken)
         prefs.edit().putString("enc_device_secret", encrypted).apply()
     }
 
     fun getDeviceSecret(): String? {
         val enc = prefs.getString("enc_device_secret", null) ?: return null
-        return runCatching { decryptWithKeystore(enc) }.getOrNull()
+        return if (enc.contains(":")) runCatching { decryptWithKeystore(enc) }.getOrNull() else enc
     }
 
     fun clearPairedCredentials() {
         prefs.edit()
             .remove("enc_device_secret")
+            .remove("enc_user_jwt")
+            .remove("enc_refresh_token")
             .remove("user_jwt")
+            .remove("user_email")
             .remove("sync_cursor")
             .apply()
     }
 
+    suspend fun signUpWithEmail(email: String, password: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanEmail = email.trim()
+            require(cleanEmail.contains("@")) { "Enter a valid email address." }
+            require(password.length >= 6) { "Password must be at least 6 characters." }
+
+            val body = JSONObject().put("email", cleanEmail).put("password", password)
+            val res = callAuthEndpoint("/auth/v1/signup", body)
+            val accessToken = res.optString("access_token", "")
+            val refreshToken = res.optString("refresh_token", "")
+            if (accessToken.isNotBlank()) {
+                saveAuthTokens(accessToken, refreshToken, cleanEmail)
+                autoRegisterCurrentDeviceIfNeeded()
+                "Signed up & connected as $cleanEmail"
+            } else {
+                "Account created! Check $cleanEmail to confirm your email, then tap Sign In."
+            }
+        }
+    }
+
+    suspend fun signInWithEmail(email: String, password: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanEmail = email.trim()
+            require(cleanEmail.contains("@")) { "Enter a valid email address." }
+            require(password.isNotEmpty()) { "Enter your password." }
+
+            val body = JSONObject().put("email", cleanEmail).put("password", password)
+            val res = callAuthEndpoint("/auth/v1/token?grant_type=password", body)
+            val accessToken = res.optString("access_token", "")
+            val refreshToken = res.optString("refresh_token", "")
+            if (accessToken.isBlank()) {
+                throw IllegalStateException(res.optString("msg", res.optString("error_description", "Sign-in failed.")))
+            }
+            saveAuthTokens(accessToken, refreshToken, cleanEmail)
+            autoRegisterCurrentDeviceIfNeeded()
+            cleanEmail
+        }
+    }
+
+    suspend fun signOut() = withContext(Dispatchers.IO) {
+        clearPairedCredentials()
+        val p = repository.ensureInitialized()
+        repository.dao.upsertPreferences(p.copy(pairedDeviceName = null, pairedDeviceId = null))
+    }
+
+    private suspend fun autoRegisterCurrentDeviceIfNeeded() {
+        if (!getDeviceSecret().isNullOrBlank()) return
+        val modelName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Phone"
+        val beginRes = beginPairing(modelName).getOrNull() ?: return
+        confirmPairing(beginRes.challengeCode, modelName)
+    }
+
     suspend fun beginPairing(deviceName: String): Result<PairingChallengeInfo> = withContext(Dispatchers.IO) {
         if (!isCloudConfigured()) {
-            // Generate local offline rehearsal pairing code with 5-minute expiry so UI shows real state
-            val exp = System.currentTimeMillis() + 5 * 60_000L
-            val code = (100000..999999).random().toString()
-            prefs.edit()
-                .putString("pending_pair_code", code)
-                .putLong("pending_pair_exp", exp)
-                .apply()
-            return@withContext Result.success(
-                PairingChallengeInfo(
-                    challengeCode = code,
-                    expiresAtEpochMs = exp,
-                    deviceName = deviceName
-                )
-            )
+            return@withContext Result.failure(IllegalStateException("Cloud endpoint not configured."))
         }
         runCatching {
             val body = JSONObject()
@@ -122,22 +189,6 @@ class SupabaseSyncClient(
 
     suspend fun confirmPairing(challengeCode: String, companionName: String): Result<String> = withContext(Dispatchers.IO) {
         val cleanCode = challengeCode.trim()
-        if (!isCloudConfigured()) {
-            val expected = prefs.getString("pending_pair_code", null)
-            val exp = prefs.getLong("pending_pair_exp", 0L)
-            if (expected == null || System.currentTimeMillis() > exp) {
-                return@withContext Result.failure(IllegalStateException("Pairing challenge expired. Start a new code."))
-            }
-            if (expected != cleanCode) {
-                return@withContext Result.failure(IllegalArgumentException("Pairing code did not match."))
-            }
-            prefs.edit().remove("pending_pair_code").apply()
-            val p = repository.ensureInitialized()
-            repository.dao.upsertPreferences(
-                p.copy(pairedDeviceName = companionName, pairedDeviceId = "paired-$cleanCode")
-            )
-            return@withContext Result.success(companionName)
-        }
         runCatching {
             val body = JSONObject()
                 .put("p_challenge_code", cleanCode)
@@ -148,7 +199,7 @@ class SupabaseSyncClient(
             val pairedName = res.optString("paired_device_name", companionName)
             val p = repository.ensureInitialized()
             repository.dao.upsertPreferences(
-                p.copy(pairedDeviceName = pairedName, pairedDeviceId = res.optString("paired_device_id", "paired"))
+                p.copy(pairedDeviceName = pairedName, pairedDeviceId = res.optString("paired_device_id", getLocalDeviceId()))
             )
             pairedName
         }
@@ -157,24 +208,28 @@ class SupabaseSyncClient(
     suspend fun revokePairedDevice(): Result<Unit> = withContext(Dispatchers.IO) {
         val p = repository.ensureInitialized()
         val targetDeviceId = p.pairedDeviceId
-        if (isCloudConfigured() && !targetDeviceId.isNullOrBlank()) {
+        if (isCloudConfigured() && isSignedIn() && !targetDeviceId.isNullOrBlank()) {
             runCatching {
                 callRpc("device_revoke", JSONObject().put("p_target_device_id", targetDeviceId))
             }
         }
-        clearPairedCredentials()
+        prefs.edit().remove("enc_device_secret").remove("sync_cursor").apply()
         repository.dao.upsertPreferences(p.copy(pairedDeviceName = null, pairedDeviceId = null))
         Result.success(Unit)
     }
 
     suspend fun syncNow(): SyncRunResult = withContext(Dispatchers.IO) {
         if (!isCloudConfigured()) {
-            return@withContext SyncRunResult.UnconfiguredOrOffline(
-                "Offline mode active (Supabase endpoint not configured yet). Local changes are saved safely."
-            )
+            return@withContext SyncRunResult.UnconfiguredOrOffline("Cloud sync not configured.")
+        }
+        if (!isSignedIn()) {
+            return@withContext SyncRunResult.UnconfiguredOrOffline("Sign in with your email first to sync.")
+        }
+        if (getDeviceSecret().isNullOrBlank()) {
+            runCatching { autoRegisterCurrentDeviceIfNeeded() }
         }
         val deviceSecret = getDeviceSecret()
-            ?: return@withContext SyncRunResult.UnconfiguredOrOffline("Device is not paired for cloud sync.")
+            ?: return@withContext SyncRunResult.UnconfiguredOrOffline("Device registration incomplete. Tap Pair a device.")
 
         try {
             val pending = repository.dao.getPendingOutbox()
@@ -201,7 +256,7 @@ class SupabaseSyncClient(
                 for (i in 0 until results.length()) {
                     val r = results.getJSONObject(i)
                     val opUuid = r.getString("op_uuid")
-                    val status = r.getString("status") // APPLIED, DUPLICATE, CONFLICT, REJECTED
+                    val status = r.getString("status")
                     val matching = pending.find { it.opUuid == opUuid } ?: continue
                     if (status == "APPLIED" || status == "DUPLICATE") {
                         repository.dao.upsertOutbox(matching.copy(status = "APPLIED"))
@@ -238,44 +293,197 @@ class SupabaseSyncClient(
             )
             val nextCursor = pullRes.optLong("next_cursor", cursor)
             val changes = pullRes.optJSONArray("changes") ?: JSONArray()
+            val appliedCount = applyPulledChanges(changes)
             prefs.edit().putLong("sync_cursor", nextCursor).apply()
 
             val curPrefs = repository.ensureInitialized()
             repository.dao.upsertPreferences(curPrefs.copy(lastSyncEpochMs = System.currentTimeMillis()))
-            SyncRunResult.Success(pushedCount = pushedCount, pulledCount = changes.length())
+            SyncRunResult.Success(pushedCount = pushedCount, pulledCount = appliedCount)
         } catch (se: SecurityException) {
-            SyncRunResult.AuthOrRevokedError(se.message ?: "Device revoked or unauthorized")
+            SyncRunResult.AuthOrRevokedError(se.message ?: "Session expired or device revoked")
         } catch (e: Exception) {
             SyncRunResult.UnconfiguredOrOffline(e.message ?: "Network unavailable; changes remain queued")
         }
     }
 
-    private fun callRpc(fnName: String, body: JSONObject): JSONObject {
-        val endpoint = "${getSupabaseUrl()}/rest/v1/rpc/$fnName"
+    private suspend fun applyPulledChanges(changes: JSONArray): Int {
+        var applied = 0
+        val localId = getLocalDeviceId()
+        val now = System.currentTimeMillis()
+        for (i in 0 until changes.length()) {
+            val ch = changes.optJSONObject(i) ?: continue
+            if (ch.optString("origin_device_id") == localId) continue
+            val entityType = ch.optString("entity_type")
+            val payload = ch.optJSONObject("payload") ?: continue
+            val rev = ch.optLong("revision", 1L)
+
+            when (entityType) {
+                "task" -> {
+                    val uuid = payload.optString("taskUuid")
+                    val title = payload.optString("title")
+                    if (uuid.isNotBlank() && title.isNotBlank()) {
+                        val existing = repository.dao.getTask(uuid)
+                        repository.dao.upsertTask(
+                            TaskEntity(
+                                taskUuid = uuid,
+                                title = title,
+                                minimumStep = payload.optString("minimumStep", "").takeIf { it.isNotBlank() && it != "null" },
+                                resumeNote = payload.optString("resumeNote", existing?.resumeNote ?: ""),
+                                isPriority = payload.optBoolean("isPriority", existing?.isPriority ?: false),
+                                createdDayKey = existing?.createdDayKey ?: "2026-12-17",
+                                createdAtEpochMs = existing?.createdAtEpochMs ?: now,
+                                updatedAtEpochMs = now,
+                                archivedAtEpochMs = if (payload.has("archivedAtEpochMs")) payload.optLong("archivedAtEpochMs") else existing?.archivedAtEpochMs,
+                                revision = rev
+                            )
+                        )
+                        applied++
+                    }
+                }
+                "task_day_entry" -> {
+                    val tId = payload.optString("taskUuid")
+                    val day = payload.optString("dayKey")
+                    val st = payload.optString("status")
+                    if (tId.isNotBlank() && day.isNotBlank() && st.isNotBlank()) {
+                        val task = repository.dao.getTask(tId)
+                        repository.dao.upsertTaskDayEntry(
+                            TaskDayEntryEntity(
+                                taskUuid = tId,
+                                dayKey = day,
+                                taskTitleSnapshot = task?.title ?: "Task",
+                                status = st,
+                                updatedAtEpochMs = now,
+                                revision = rev
+                            )
+                        )
+                        applied++
+                    }
+                }
+                "habit" -> {
+                    val hId = payload.optString("habitUuid")
+                    val title = payload.optString("title")
+                    val effDay = payload.optString("effectiveFromDayKey", "2026-12-17")
+                    val daysCsv = payload.optString("daysOfWeekCsv", "0,1,2,3,4,5,6")
+                    if (hId.isNotBlank() && title.isNotBlank()) {
+                        val existing = repository.dao.getHabit(hId)
+                        repository.dao.upsertHabit(
+                            HabitEntity(
+                                habitUuid = hId,
+                                title = title,
+                                category = existing?.category ?: "Personal",
+                                unit = existing?.unit,
+                                targetValue = existing?.targetValue,
+                                minimumStep = existing?.minimumStep,
+                                defaultDaysCsv = daysCsv,
+                                createdDayKey = existing?.createdDayKey ?: effDay,
+                                archivedDayKey = payload.optString("archivedDayKey", "").takeIf { it.isNotBlank() } ?: existing?.archivedDayKey,
+                                updatedAtEpochMs = now,
+                                revision = rev
+                            )
+                        )
+                        repository.dao.upsertHabitSchedule(HabitScheduleEntity(hId, effDay, daysCsv, now))
+                        applied++
+                    }
+                }
+                "habit_checkin" -> {
+                    val hId = payload.optString("habitUuid")
+                    val day = payload.optString("dayKey")
+                    val level = payload.optString("level", "FULL")
+                    if (hId.isNotBlank() && day.isNotBlank()) {
+                        val num = if (payload.has("numericValue") && !payload.isNull("numericValue")) payload.optDouble("numericValue") else null
+                        repository.dao.upsertHabitCheckIn(
+                            HabitDayCheckInEntity(
+                                habitUuid = hId,
+                                dayKey = day,
+                                level = level,
+                                numericValue = num?.takeIf { !it.isNaN() },
+                                updatedAtEpochMs = now,
+                                revision = rev
+                            )
+                        )
+                        applied++
+                    }
+                }
+            }
+        }
+        return applied
+    }
+
+    private fun callAuthEndpoint(subPath: String, body: JSONObject): JSONObject {
+        val endpoint = "${getSupabaseUrl()}$subPath"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 5000
-            readTimeout = 5000
+            connectTimeout = 7000
+            readTimeout = 7000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("apikey", getSupabaseAnonKey())
-            val jwt = prefs.getString("user_jwt", null) ?: getSupabaseAnonKey()
-            setRequestProperty("Authorization", "Bearer $jwt")
         }
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
         val code = conn.responseCode
-        if (code == 401 || code == 403) {
-            conn.disconnect()
-            throw SecurityException("Device authorization failed or revoked ($code)")
-        }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
         conn.disconnect()
+        val parsed = if (text.trim().startsWith("{")) JSONObject(text) else JSONObject().put("raw", text)
+        if (code !in 200..299) {
+            val errMsg = parsed.optString("msg")
+                .ifBlank { parsed.optString("error_description") }
+                .ifBlank { parsed.optString("message", "Authentication error ($code)") }
+            throw IllegalStateException(errMsg)
+        }
+        return parsed
+    }
+
+    private fun tryRefreshJwt(): Boolean {
+        val rt = getRefreshToken() ?: return false
+        return runCatching {
+            val res = callAuthEndpoint("/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", rt))
+            val newAccess = res.optString("access_token", "")
+            val newRefresh = res.optString("refresh_token", rt)
+            if (newAccess.isNotBlank()) {
+                saveAuthTokens(newAccess, newRefresh, getSignedInEmail() ?: "")
+                true
+            } else false
+        }.getOrDefault(false)
+    }
+
+    private fun callRpc(fnName: String, body: JSONObject, allowRetry: Boolean = true): JSONObject {
+        val endpoint = "${getSupabaseUrl()}/rest/v1/rpc/$fnName"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 6000
+            readTimeout = 6000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("apikey", getSupabaseAnonKey())
+            val jwt = getUserJwt()
+            if (!jwt.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $jwt")
+            }
+        }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+        val code = conn.responseCode
+        if ((code == 401 || code == 403) && allowRetry && tryRefreshJwt()) {
+            conn.disconnect()
+            return callRpc(fnName, body, allowRetry = false)
+        }
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        if (code == 401 || code == 403) {
+            val parsedErr = runCatching { JSONObject(text).optString("message") }.getOrNull()
+            throw SecurityException(parsedErr?.takeIf { it.isNotBlank() } ?: "Please sign in to sync ($code)")
+        }
+        if (code !in 200..299) {
+            val parsedErr = runCatching { JSONObject(text).optString("message") }.getOrNull()
+            throw IllegalStateException(parsedErr?.takeIf { it.isNotBlank() } ?: "Server error ($code)")
+        }
         return if (text.trim().startsWith("{")) JSONObject(text) else JSONObject().put("raw", text)
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val alias = "guardian_device_cred_key_v1"
+        val alias = "becoming_device_cred_key_v1"
         val existing = ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry
         if (existing != null) return existing.secretKey
 

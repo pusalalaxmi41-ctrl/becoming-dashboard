@@ -41,20 +41,23 @@ android {
         applicationId = "com.becoming.dashboard"
         minSdk = 24
         targetSdk = (project.findProperty("targetSdk")?.toString()?.toIntOrNull()) ?: 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val defaultSupabaseUrl = "https://aoefktfxpaasroiavnyu.supabase.co"
+        val defaultSupabaseAnonKey = "sb_publishable_kTeMreygUyTITp-H36MlSA_hQBFXKwh"
 
         buildConfigField(
             "String",
             "SUPABASE_URL",
-            "\"${(project.findProperty("SUPABASE_URL") ?: System.getenv("BECOMING_SUPABASE_URL") ?: "").toString()}\""
+            "\"${(project.findProperty("SUPABASE_URL") ?: System.getenv("BECOMING_SUPABASE_URL") ?: defaultSupabaseUrl).toString()}\""
         )
         buildConfigField(
             "String",
             "SUPABASE_ANON_KEY",
-            "\"${(project.findProperty("SUPABASE_ANON_KEY") ?: System.getenv("BECOMING_SUPABASE_ANON_KEY") ?: "").toString()}\""
+            "\"${(project.findProperty("SUPABASE_ANON_KEY") ?: System.getenv("BECOMING_SUPABASE_ANON_KEY") ?: defaultSupabaseAnonKey).toString()}\""
         )
     }
 

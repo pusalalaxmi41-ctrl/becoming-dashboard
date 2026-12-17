@@ -112,6 +112,8 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
 
     val cloudConfigured get() = graph.syncClient.isCloudConfigured()
     val hasCredentials get() = !graph.syncClient.getDeviceSecret().isNullOrBlank()
+    val isSignedIn get() = graph.syncClient.isSignedIn()
+    val signedInEmail get() = graph.syncClient.getSignedInEmail()
 
     private data class DailyTasks(
         val today: String,
@@ -866,6 +868,33 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
             val prefs = repository.ensureInitialized()
             repository.dao.upsertPreferences(prefs.copy(autoJoinSharedSessions = enabled))
             postMessage(if (enabled) "Auto-join enabled for paired sessions." else "Auto-join turned off.")
+        }
+    }
+
+    fun signUpCloudAccount(email: String, password: String) {
+        viewModelScope.launch {
+            graph.syncClient.signUpWithEmail(email, password)
+                .onSuccess { msg -> postMessage(msg) }
+                .onFailure { e -> postMessage(e.message ?: "Sign-up failed.", isError = true) }
+        }
+    }
+
+    fun signInCloudAccount(email: String, password: String) {
+        viewModelScope.launch {
+            graph.syncClient.signInWithEmail(email, password)
+                .onSuccess { em ->
+                    postMessage("Signed in as $em.")
+                    runManualSync()
+                }
+                .onFailure { e -> postMessage(e.message ?: "Sign-in failed.", isError = true) }
+        }
+    }
+
+    fun signOutCloudAccount() {
+        viewModelScope.launch {
+            graph.syncClient.signOut()
+            _pairingChallenge.value = null
+            postMessage("Signed out of cloud sync.")
         }
     }
 
