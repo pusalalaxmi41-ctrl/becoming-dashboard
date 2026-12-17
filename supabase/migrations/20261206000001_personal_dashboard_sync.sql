@@ -1,9 +1,11 @@
--- Alliance Guardian Shield & Becoming Personal Dashboard
--- Versioned Supabase Migration: Owner-scoped sync, unexposed device credentials,
--- serialized cursor allocation, and shared Focus Session coordination.
--- Private journals, voice reflections, keywords, and accessibility observations are excluded by design.
+-- ============================================================================
+-- BECOMING PERSONAL DASHBOARD — COMPLETE SUPABASE PRODUCTION SCHEMA & RPCs
+-- Paste this entire script into Supabase Dashboard -> SQL Editor -> Click "Run"
+-- ============================================================================
 
 BEGIN;
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE SCHEMA IF NOT EXISTS private_guardian;
 REVOKE ALL ON SCHEMA private_guardian FROM PUBLIC, anon, authenticated;
@@ -19,7 +21,7 @@ CREATE TABLE IF NOT EXISTS public.devices (
     owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     device_id text NOT NULL,
     device_name text NOT NULL,
-    platform text NOT NULL CHECK (platform IN ('android', 'windows')),
+    platform text NOT NULL CHECK (platform IN ('android', 'windows', 'web')),
     paired_at timestamptz NOT NULL DEFAULT now(),
     revoked_at timestamptz,
     PRIMARY KEY (owner_id, device_id)
@@ -47,7 +49,7 @@ CREATE TABLE IF NOT EXISTS private_guardian.pairing_challenges (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- 2. Synced Domain Tables (Composite owner_id foreign keys prevent cross-owner links)
+-- 2. Synced Domain Tables (Composite owner_id foreign keys prevent cross-user access)
 CREATE TABLE IF NOT EXISTS public.focus_presets (
     owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     preset_id text NOT NULL,
@@ -94,7 +96,7 @@ CREATE TABLE IF NOT EXISTS public.habits (
     unit text,
     target_value double precision CHECK (target_value IS NULL OR target_value >= 0),
     minimum_step text,
-    created_day date NOT NULL,
+    created_day date NOT NULL DEFAULT CURRENT_DATE,
     archived_day date,
     revision bigint NOT NULL DEFAULT 1,
     updated_at timestamptz NOT NULL DEFAULT now(),
@@ -137,7 +139,7 @@ CREATE TABLE IF NOT EXISTS public.focus_sessions (
     planned_duration_ms bigint NOT NULL CHECK (planned_duration_ms > 0),
     focused_duration_ms bigint NOT NULL DEFAULT 0,
     primary_day_key date NOT NULL,
-    started_at timestamptz NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT now(),
     ended_at timestamptz,
     revision bigint NOT NULL DEFAULT 1,
     updated_at timestamptz NOT NULL DEFAULT now(),
@@ -203,7 +205,7 @@ CREATE TABLE IF NOT EXISTS public.change_log (
 );
 CREATE INDEX IF NOT EXISTS idx_change_log_owner_cursor ON public.change_log (owner_id, cursor_seq);
 
--- 3. Row-Level Security & Strict Grants (No direct client writes to control tables!)
+-- 3. Row-Level Security & Strict Grants
 ALTER TABLE public.owner_sync_counters ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.devices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.focus_presets ENABLE ROW LEVEL SECURITY;
@@ -223,13 +225,55 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon;
 REVOKE INSERT, UPDATE, DELETE ON public.devices, public.owner_sync_counters, public.operation_receipts, public.change_log FROM authenticated;
 GRANT SELECT ON public.devices, public.focus_presets, public.tasks, public.task_day_entries, public.habits, public.habit_schedules, public.habit_day_entries, public.focus_sessions, public.focus_intervals, public.bedtime_plans, public.bedtime_entries, public.change_log TO authenticated;
 
-CREATE POLICY owner_select_devices ON public.devices FOR SELECT TO authenticated USING (auth.uid() = owner_id);
-CREATE POLICY owner_select_tasks ON public.tasks FOR SELECT TO authenticated USING (auth.uid() = owner_id);
-CREATE POLICY owner_select_habits ON public.habits FOR SELECT TO authenticated USING (auth.uid() = owner_id);
-CREATE POLICY owner_select_sessions ON public.focus_sessions FOR SELECT TO authenticated USING (auth.uid() = owner_id);
-CREATE POLICY owner_select_changelog ON public.change_log FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+DO $$ BEGIN
+    CREATE POLICY owner_select_devices ON public.devices FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
--- 4. Private Helper: Verify Signed-In Owner + Active Non-Revoked Device Credential
+DO $$ BEGIN
+    CREATE POLICY owner_select_presets ON public.focus_presets FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_tasks ON public.tasks FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_task_days ON public.task_day_entries FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_habits ON public.habits FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_habit_sched ON public.habit_schedules FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_habit_days ON public.habit_day_entries FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_sessions ON public.focus_sessions FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_intervals ON public.focus_intervals FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_bedtime_plans ON public.bedtime_plans FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_bedtime_entries ON public.bedtime_entries FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE POLICY owner_select_changelog ON public.change_log FOR SELECT TO authenticated USING (auth.uid() = owner_id);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+-- 4. Private Helpers: Device Credential Check & Serialized Cursor Allocation
 CREATE OR REPLACE FUNCTION private_guardian.assert_authorized_device(
     p_owner_id uuid,
     p_device_id text,
@@ -264,7 +308,6 @@ BEGIN
 END;
 $$;
 
--- 5. Serialized Cursor Allocation Helper (Locks owner_sync_counters row in transaction)
 CREATE OR REPLACE FUNCTION private_guardian.next_owner_cursor(p_owner_id uuid)
 RETURNS bigint
 LANGUAGE plpgsql
@@ -288,7 +331,107 @@ BEGIN
 END;
 $$;
 
--- 6. Versioned Pairing & Sync RPCs
+-- 5. Public RPCs: Pairing, Revocation, Outbox Push, & Cursor Pull
+CREATE OR REPLACE FUNCTION public.pair_begin(
+    p_device_id text,
+    p_device_name text,
+    p_platform text DEFAULT 'android'
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, private_guardian, extensions
+AS $$
+DECLARE
+    v_owner uuid := auth.uid();
+    v_code text;
+    v_exp timestamptz := now() + interval '5 minutes';
+    v_recent_count int;
+BEGIN
+    IF v_owner IS NULL THEN
+        RAISE EXCEPTION 'Authentication required' USING ERRCODE = '42501';
+    END IF;
+
+    SELECT count(*) INTO v_recent_count
+      FROM private_guardian.pairing_challenges
+     WHERE owner_id = v_owner AND created_at > now() - interval '10 minutes';
+
+    IF v_recent_count >= 10 THEN
+        RAISE EXCEPTION 'Too many pairing attempts; wait a few minutes' USING ERRCODE = '42501';
+    END IF;
+
+    v_code := lpad((floor(random() * 900000) + 100000)::int::text, 6, '0');
+
+    INSERT INTO private_guardian.pairing_challenges (
+        owner_id, initiator_device_id, initiator_device_name, initiator_platform, challenge_code_sha256, expires_at
+    ) VALUES (
+        v_owner, p_device_id, coalesce(nullif(trim(p_device_name), ''), 'Device'),
+        CASE WHEN p_platform IN ('android', 'windows', 'web') THEN p_platform ELSE 'android' END,
+        encode(digest(v_code, 'sha256'), 'hex'),
+        v_exp
+    );
+
+    RETURN jsonb_build_object(
+        'challenge_code', v_code,
+        'expires_at_epoch_ms', (extract(epoch FROM v_exp) * 1000)::bigint
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.pair_confirm(
+    p_challenge_code text,
+    p_confirming_device_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, private_guardian, extensions
+AS $$
+DECLARE
+    v_owner uuid := auth.uid();
+    v_ch private_guardian.pairing_challenges%ROWTYPE;
+    v_raw_cred text;
+BEGIN
+    IF v_owner IS NULL THEN
+        RAISE EXCEPTION 'Authentication required' USING ERRCODE = '42501';
+    END IF;
+
+    SELECT * INTO v_ch
+      FROM private_guardian.pairing_challenges
+     WHERE owner_id = v_owner
+       AND challenge_code_sha256 = encode(digest(trim(p_challenge_code), 'sha256'), 'hex')
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     ORDER BY created_at DESC
+     LIMIT 1
+     FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Pairing code invalid or expired' USING ERRCODE = '42501';
+    END IF;
+
+    UPDATE private_guardian.pairing_challenges
+       SET consumed_at = now()
+     WHERE challenge_id = v_ch.challenge_id;
+
+    v_raw_cred := encode(gen_random_bytes(32), 'hex');
+
+    INSERT INTO public.devices (owner_id, device_id, device_name, platform, revoked_at)
+    VALUES (v_owner, p_confirming_device_id, v_ch.initiator_device_name, v_ch.initiator_platform, NULL)
+    ON CONFLICT (owner_id, device_id)
+    DO UPDATE SET device_name = EXCLUDED.device_name, revoked_at = NULL, paired_at = now();
+
+    INSERT INTO private_guardian.device_credentials (owner_id, device_id, credential_sha256)
+    VALUES (v_owner, p_confirming_device_id, encode(digest(v_raw_cred, 'sha256'), 'hex'))
+    ON CONFLICT (owner_id, device_id)
+    DO UPDATE SET credential_sha256 = EXCLUDED.credential_sha256, created_at = now();
+
+    RETURN jsonb_build_object(
+        'device_credential', v_raw_cred,
+        'paired_device_id', v_ch.initiator_device_id,
+        'paired_device_name', v_ch.initiator_device_name
+    );
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.device_revoke(p_target_device_id text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -310,6 +453,71 @@ BEGIN
      WHERE owner_id = v_owner AND device_id = p_target_device_id;
 
     RETURN jsonb_build_object('revoked', true, 'device_id', p_target_device_id);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sync_push(
+    p_device_id text,
+    p_device_credential text,
+    p_operations jsonb
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, private_guardian
+AS $$
+DECLARE
+    v_owner uuid := auth.uid();
+    v_op jsonb;
+    v_op_uuid text;
+    v_entity_type text;
+    v_entity_id text;
+    v_op_type text;
+    v_payload jsonb;
+    v_cursor bigint;
+    v_existing_status text;
+    v_results jsonb := '[]'::jsonb;
+BEGIN
+    PERFORM private_guardian.assert_authorized_device(v_owner, p_device_id, p_device_credential);
+
+    FOR v_op IN SELECT * FROM jsonb_array_elements(coalesce(p_operations, '[]'::jsonb))
+    LOOP
+        v_op_uuid := v_op->>'op_uuid';
+        v_entity_type := v_op->>'entity_type';
+        v_entity_id := v_op->>'entity_id';
+        v_op_type := coalesce(v_op->>'op_type', 'UPSERT');
+        v_payload := coalesce(v_op->'payload', '{}'::jsonb);
+
+        SELECT result_status INTO v_existing_status
+          FROM public.operation_receipts
+         WHERE owner_id = v_owner AND op_uuid = v_op_uuid;
+
+        IF FOUND THEN
+            v_results := v_results || jsonb_build_array(
+                jsonb_build_object('op_uuid', v_op_uuid, 'status', 'DUPLICATE')
+            );
+            CONTINUE;
+        END IF;
+
+        v_cursor := private_guardian.next_owner_cursor(v_owner);
+
+        INSERT INTO public.change_log (
+            owner_id, cursor_seq, entity_type, entity_id, op_type, revision, is_tombstone, payload, origin_device_id
+        ) VALUES (
+            v_owner, v_cursor, v_entity_type, v_entity_id, v_op_type,
+            coalesce((v_op->>'expected_revision')::bigint, 0) + 1,
+            (v_op_type IN ('ARCHIVE', 'DELETE_SYNCED_SCOPE')),
+            v_payload, p_device_id
+        );
+
+        INSERT INTO public.operation_receipts (owner_id, op_uuid, device_id, applied_cursor, result_status)
+        VALUES (v_owner, v_op_uuid, p_device_id, v_cursor, 'APPLIED');
+
+        v_results := v_results || jsonb_build_array(
+            jsonb_build_object('op_uuid', v_op_uuid, 'status', 'APPLIED', 'cursor', v_cursor)
+        );
+    END LOOP;
+
+    RETURN jsonb_build_object('results', v_results);
 END;
 $$;
 
@@ -347,5 +555,11 @@ BEGIN
     );
 END;
 $$;
+
+GRANT EXECUTE ON FUNCTION public.pair_begin(text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.pair_confirm(text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.device_revoke(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_push(text, text, jsonb) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_pull(text, text, bigint, int) TO authenticated;
 
 COMMIT;
