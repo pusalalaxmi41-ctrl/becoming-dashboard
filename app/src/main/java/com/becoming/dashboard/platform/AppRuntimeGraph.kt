@@ -1,6 +1,7 @@
 package com.becoming.dashboard.platform
 
 import android.content.Context
+import com.becoming.dashboard.GuardianMonitorService
 import com.becoming.dashboard.data.local.GuardianDatabase
 import com.becoming.dashboard.data.local.GuardianPrivateDatabase
 import com.becoming.dashboard.data.local.PlannerRepository
@@ -9,10 +10,15 @@ import com.becoming.dashboard.domain.DayCalendarEngine
 import com.becoming.dashboard.domain.FeedSurfaceClassifier
 import com.becoming.dashboard.domain.ObservableDayTracker
 import com.becoming.dashboard.domain.SessionCoordinator
+import com.becoming.dashboard.domain.SessionLifecycleState
+import com.becoming.dashboard.domain.SessionTransitionResult
 import com.becoming.dashboard.domain.SupportedFeed
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -33,14 +39,21 @@ class AppRuntimeGraph private constructor(appContext: Context) {
         classifier = classifier
     )
 
+    val shield = ShieldStore(appContext)
+    val reminder = BedtimeReminder(appContext)
+
+    @Volatile
+    var coverEnabled: Boolean = true
+
+    @Volatile
+    var shadowMode: Boolean = false
+
     val overlayController = FeedOverlayController(
         context = appContext,
-        onReturnToTask = {
-            // Leaving feed & returning to app naturally resumes a feed-paused session
-        },
+        onReturnToTask = {},
         onTakeABreak = {
             val res = sessionCoordinator.takeABreakFromFeedCover()
-            if (res is com.becoming.dashboard.domain.SessionTransitionResult.Success) {
+            if (res is SessionTransitionResult.Success) {
                 renderOverlay(res.snapshot)
             }
         },
@@ -55,7 +68,7 @@ class AppRuntimeGraph private constructor(appContext: Context) {
         onEndSession = {
             val cur = sessionCoordinator.session.value
             val res = sessionCoordinator.endSessionEarly("Ended from feed cover")
-            if (res is com.becoming.dashboard.domain.SessionTransitionResult.Success) {
+            if (res is SessionTransitionResult.Success) {
                 renderOverlay(res.snapshot)
                 if (cur != null) {
                     appScope.launch(Dispatchers.IO) {
@@ -72,21 +85,33 @@ class AppRuntimeGraph private constructor(appContext: Context) {
 
     init {
         appScope.launch(Dispatchers.IO) {
+            val schedule = shield.rules.map { it.releaseTime to it.skippedNight }.distinctUntilChanged()
+            combine(repository.dao.observeBedtimePlan(), schedule) { plan, _ -> plan }.collect { plan ->
+                shield.plan.value = plan
+                reminder.refresh(plan, shield.rules.value)
+            }
+        }
+        appScope.launch(Dispatchers.IO) {
             val prefs = repository.ensureInitialized()
             dayTracker.updateZoneProspectively(DayCalendarEngine.parseZoneOrDefault(prefs.timeZoneId))
+            coverEnabled = prefs.feedCoverFeatureFlagEnabled
+            shadowMode = prefs.shadowFeedMode
             overlayController.isFeedCoverFeatureFlagEnabled = prefs.feedCoverFeatureFlagEnabled
             refreshClassifierFromPrefs(prefs.enabledFeedsCsv, prefs.explicitAppWidePackagesJson)
+            shield.refreshSystemStatuses()
 
-            // Recover any active Study/Work/Wind-down session persisted prior to process death or restart
+            if (shield.rules.value.panicUntil > System.currentTimeMillis()) {
+                GuardianMonitorService.startIfSessionActive(appContext)
+            }
+
             val recoverable = repository.loadRecoverableSessionPair()
             if (recoverable != null) {
                 val restored = sessionCoordinator.restorePersistedSession(recoverable.first, recoverable.second)
-                if (restored.isActiveOnDevice && restored.state == com.becoming.dashboard.domain.SessionLifecycleState.RUNNING) {
-                    com.becoming.dashboard.GuardianMonitorService.startIfSessionActive(appContext)
+                if (restored.isActiveOnDevice && restored.state == SessionLifecycleState.RUNNING) {
+                    GuardianMonitorService.startIfSessionActive(appContext)
                 }
             }
 
-            // Run read-only legacy snapshot inspection & idempotent import on startup before user writes
             val rawLegacy = LegacySnapshotCollector.collectNativeLegacySnapshots(appContext)
             if (rawLegacy.isNotEmpty()) {
                 repository.importLegacySnapshotsIdempotent(

@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import com.becoming.dashboard.ui.MainTab
 import com.becoming.dashboard.ui.PersonalDashboardApp
 import com.becoming.dashboard.ui.PlannerViewModel
 import kotlinx.coroutines.Dispatchers
@@ -25,16 +26,28 @@ class MainActivity : ComponentActivity() {
         const val RETURN_TO_FOCUS = "com.becoming.dashboard.RETURN_TO_FOCUS"
     }
 
+    private val viewModel: PlannerViewModel by viewModels()
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == RETURN_TO_FOCUS) viewModel.selectTab(com.becoming.dashboard.ui.MainTab.FOCUS)
+        openDestination(intent)
     }
 
-    private val viewModel: PlannerViewModel by viewModels()
+    private fun openDestination(intent: Intent?) {
+        if (intent == null) return
+        when {
+            intent.action == RETURN_TO_FOCUS || intent.getStringExtra("destination") == "focus" ->
+                viewModel.selectTab(MainTab.FOCUS)
+            intent.getStringExtra("destination") == "shield" ->
+                viewModel.selectTab(MainTab.SHIELD)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.action == RETURN_TO_FOCUS) viewModel.selectTab(com.becoming.dashboard.ui.MainTab.FOCUS)
+        if (savedInstanceState == null) {
+            openDestination(intent)
+        }
 
         setContent {
             val scope = rememberCoroutineScope()

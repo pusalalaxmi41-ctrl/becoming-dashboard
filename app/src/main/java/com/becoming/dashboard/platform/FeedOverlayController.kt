@@ -2,7 +2,6 @@ package com.becoming.dashboard.platform
 
 import android.animation.ValueAnimator
 import android.content.Context
-import android.provider.Settings
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -11,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -22,12 +22,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.becoming.dashboard.MainActivity
 import com.becoming.dashboard.domain.ActiveSessionSnapshot
+import com.becoming.dashboard.domain.AutoPanicKeywords
+import com.becoming.dashboard.domain.FeedAllowanceSnapshot
+import java.util.Locale
 
-/**
- * Renders the non-intercepting top Feed Pill and the user-controlled Feed Cover
- * strictly inside positively identified selected feeds when a session with
- * feedRemindersEnabled == true is active.
- */
 class FeedOverlayController(
     private val context: Context,
     private val onReturnToTask: () -> Unit,
@@ -51,7 +49,19 @@ class FeedOverlayController(
     private var coverReturnBtn: Button? = null
     private var coverBreakBtn: Button? = null
     private var coverExtendBtn: Button? = null
+    private var coverIncorrectBtn: Button? = null
+    private var coverEndBtn: Button? = null
     private var isCoverAttached = false
+
+    private var panicOverlayView: ScrollView? = null
+    private var panicBadgeText: TextView? = null
+    private var panicTimerText: TextView? = null
+    private var panicBreathText: TextView? = null
+    private var panicAffirmationText: TextView? = null
+    private var panicExtendCallback: (() -> Unit)? = null
+    private var panicOpenShieldCallback: (() -> Unit)? = null
+    private var affIndex = 0
+    private var isPanicAttached = false
 
     private var lastAnnouncedThresholdSec: Int = -1
 
@@ -68,16 +78,120 @@ class FeedOverlayController(
         }
     }
 
+    fun renderEverydayFeed(feed: FeedAllowanceSnapshot?, coverEnabled: Boolean) {
+        mainHandler.post {
+            val wm = windowManager ?: return@post
+            detachPanic()
+            if (feed == null || (!feed.shouldShowPill && !feed.shouldShowCover)) {
+                detachPill()
+                detachCover()
+                lastAnnouncedThresholdSec = -1
+                return@post
+            }
+            val remSec = ((feed.remainingAllowanceMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+            if (feed.shouldShowPill || (feed.shouldShowCover && !coverEnabled)) {
+                detachCover()
+                ensurePillAttached(wm)
+                val timeFormatted = String.format(Locale.ROOT, "%d:%02d", remSec / 60, remSec % 60)
+                val feedName = feed.activeFeedLabel?.removePrefix("Instagram ")?.removePrefix("YouTube ") ?: "Feed"
+                pillLabelText?.text = "$feedName · $timeFormatted left"
+                updatePill(remSec <= 30, false)
+            } else {
+                detachPill()
+                ensureCoverAttached(wm, false)
+                val feedName = feed.activeFeedLabel ?: "Selected feed"
+                coverHeaderText?.text = "Time to leave $feedName"
+                coverTaskText?.text = "Your 2-minute everyday visit is up"
+                coverSubtitleView?.text = "Leave both feeds for 15 minutes to reset your visit."
+                coverReturnBtn?.text = "Leave feed"
+                coverReturnBtn?.setOnClickListener {
+                    onReturnToTask()
+                    openMainApp("shield")
+                }
+                coverBreakBtn?.visibility = View.GONE
+                coverExtendBtn?.visibility = if (feed.extensionUsed) View.GONE else View.VISIBLE
+                coverExtendBtn?.text = "Two more minutes"
+                coverExtendBtn?.setOnClickListener { onAllowTwoMoreMinutes() }
+                coverIncorrectBtn?.visibility = View.VISIBLE
+                coverIncorrectBtn?.text = "Incorrect match"
+                coverIncorrectBtn?.setOnClickListener { onIncorrectMatch() }
+                coverEndBtn?.visibility = View.GONE
+            }
+        }
+    }
+
+    fun showBlock(
+        title: String,
+        detail: String,
+        dark: Boolean,
+        chrome: Boolean,
+        onOpenShield: () -> Unit,
+        onChromeBack: () -> Unit
+    ) {
+        mainHandler.post {
+            val wm = windowManager ?: return@post
+            detachPill()
+            detachPanic()
+            ensureCoverAttached(wm, dark)
+            coverHeaderText?.text = title
+            coverTaskText?.text = detail
+            coverSubtitleView?.text = "You can review your timer or rules in Becoming Shield."
+            coverReturnBtn?.text = "Open Shield"
+            coverReturnBtn?.setOnClickListener { onOpenShield() }
+            coverBreakBtn?.visibility = View.GONE
+            coverExtendBtn?.visibility = View.GONE
+            coverEndBtn?.visibility = View.GONE
+            coverIncorrectBtn?.text = "Go back"
+            coverIncorrectBtn?.visibility = if (chrome) View.VISIBLE else View.GONE
+            coverIncorrectBtn?.setOnClickListener { onChromeBack() }
+        }
+    }
+
+    fun showPanicBlackout(
+        reasonLabel: String,
+        remainingMs: Long,
+        breathStep: Int,
+        onExtendFiveMinutes: () -> Unit,
+        onOpenShield: () -> Unit
+    ) {
+        mainHandler.post {
+            val wm = windowManager ?: return@post
+            detachPill()
+            detachCover()
+            panicExtendCallback = onExtendFiveMinutes
+            panicOpenShieldCallback = onOpenShield
+            ensurePanicAttached(wm)
+
+            val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1000L
+            val mins = totalSec / 60L
+            val secs = totalSec % 60L
+            panicTimerText?.text = String.format(Locale.ROOT, "%02d:%02d", mins, secs)
+            panicBadgeText?.text = "🛡 ${reasonLabel.uppercase(Locale.ROOT)}"
+
+            val phase = (breathStep / 4) % 4
+            val secLeft = 4 - (breathStep % 4)
+            val phases = arrayOf(
+                "🫁 Box Breath: Inhale Slowly Through Nose... (${secLeft}s)",
+                "🫁 Box Breath: Hold Gently... (${secLeft}s)",
+                "🫁 Box Breath: Exhale Completely... (${secLeft}s)",
+                "🫁 Box Breath: Stay Grounded... (${secLeft}s)"
+            )
+            panicBreathText?.text = phases[phase]
+        }
+    }
+
     fun clearAll() {
         mainHandler.post {
             detachPill()
             detachCover()
+            detachPanic()
             lastAnnouncedThresholdSec = -1
         }
     }
 
     private fun renderOnMainThread(snapshot: ActiveSessionSnapshot?) {
         val wm = windowManager ?: return
+        detachPanic()
         val feed = snapshot?.feedAllowance
 
         if (snapshot == null || !snapshot.isActiveOnDevice || !snapshot.feedRemindersEnabled || feed == null) {
@@ -94,12 +208,11 @@ class FeedOverlayController(
             ensurePillAttached(wm)
             val mins = remSec / 60
             val secs = remSec % 60
-            val timeFormatted = String.format("%d:%02d", mins, secs)
+            val timeFormatted = String.format(Locale.ROOT, "%d:%02d", mins, secs)
             val feedName = feed.activeFeedLabel?.removePrefix("Instagram ")?.removePrefix("YouTube ") ?: "Feed"
             pillLabelText?.text = "$feedName · $timeFormatted left"
             updatePill(remSec <= 30, snapshot.isWindDown)
 
-            // Meaningful TalkBack announcements ONLY at 60s, 30s, 10s (never every second!)
             if (remSec in setOf(60, 30, 10) && lastAnnouncedThresholdSec != remSec) {
                 lastAnnouncedThresholdSec = remSec
                 pillView?.announceForAccessibility("$feedName allowance: $remSec seconds remaining.")
@@ -111,13 +224,26 @@ class FeedOverlayController(
             val feedName = feed.activeFeedLabel ?: "Selected feed"
             coverHeaderText?.text = "$feedName time is up"
             coverTaskText?.text = taskName
+            coverSubtitleView?.text = "Choose what you’d like to do next."
             coverReturnBtn?.text = if (snapshot.isWindDown) "Continue wind-down" else "Return to my task"
+            coverReturnBtn?.setOnClickListener {
+                onReturnToTask()
+                openMainApp("focus")
+            }
+            coverBreakBtn?.visibility = View.VISIBLE
+            coverBreakBtn?.setOnClickListener { onTakeABreak() }
             if (feed.extensionUsed) {
                 coverExtendBtn?.visibility = View.GONE
             } else {
                 coverExtendBtn?.visibility = View.VISIBLE
                 coverExtendBtn?.text = "Two more minutes"
+                coverExtendBtn?.setOnClickListener { onAllowTwoMoreMinutes() }
             }
+            coverIncorrectBtn?.visibility = View.VISIBLE
+            coverIncorrectBtn?.text = "Incorrect match"
+            coverIncorrectBtn?.setOnClickListener { onIncorrectMatch() }
+            coverEndBtn?.visibility = View.VISIBLE
+            coverEndBtn?.setOnClickListener { onEndSession() }
 
             if (lastAnnouncedThresholdSec != 0) {
                 lastAnnouncedThresholdSec = 0
@@ -126,7 +252,6 @@ class FeedOverlayController(
                 )
             }
         } else if (feed.shouldShowCover && !isFeedCoverFeatureFlagEnabled) {
-            // Cover is gated behind feature flag until verified on physical phone: show non-blocking expired pill instead
             detachCover()
             ensurePillAttached(wm)
             val feedName = feed.activeFeedLabel?.removePrefix("Instagram ")?.removePrefix("YouTube ") ?: "Feed"
@@ -152,7 +277,6 @@ class FeedOverlayController(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                // The window already excludes status bars and the display cutout.
                 y = dp(6)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode =
@@ -176,7 +300,8 @@ class FeedOverlayController(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.OPAQUE
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
@@ -184,6 +309,29 @@ class FeedOverlayController(
             runCatching {
                 wm.addView(coverView, params)
                 isCoverAttached = true
+            }
+        }
+    }
+
+    private fun ensurePanicAttached(wm: WindowManager) {
+        if (panicOverlayView == null) {
+            panicOverlayView = buildPanicBlackoutView()
+        }
+        if (!isPanicAttached) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.OPAQUE
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            runCatching {
+                wm.addView(panicOverlayView, params)
+                isPanicAttached = true
             }
         }
     }
@@ -204,13 +352,20 @@ class FeedOverlayController(
         }
     }
 
+    private fun detachPanic() {
+        if (isPanicAttached && panicOverlayView != null) {
+            runCatching { windowManager?.removeViewImmediate(panicOverlayView) }
+            isPanicAttached = false
+        }
+    }
+
     private fun buildPillView(): LinearLayout = LinearLayout(context).apply {
         gravity = Gravity.CENTER
         minimumHeight = dp(48)
         background = GradientDrawable().apply { cornerRadius = dp(28).toFloat() }
         elevation = dp(3).toFloat()
         isFocusable = true
-        setOnClickListener { onReturnToTask(); openMainApp() }
+        setOnClickListener { onReturnToTask(); openMainApp("focus") }
         val label = TextView(context).apply {
             setPadding(dp(18), dp(8), dp(18), dp(8))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -231,14 +386,18 @@ class FeedOverlayController(
         val amber = Color.parseColor("#FFCB72")
         pillLabelText?.setTextColor(Color.parseColor("#20231F"))
         colorChange?.cancel()
-        val motion = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        val motion = runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
         if (urgent && warning == false && motion > 0f) {
             colorChange = ValueAnimator.ofArgb(normal, amber).apply {
                 duration = 220
                 addUpdateListener { shape.setColor(it.animatedValue as Int) }
                 start()
             }
-        } else shape.setColor(if (urgent) amber else normal)
+        } else {
+            shape.setColor(if (urgent) amber else normal)
+        }
         warning = urgent
     }
 
@@ -282,7 +441,7 @@ class FeedOverlayController(
         val primaryBtn = makeCoverButton("Return to my task", "#315A47", "#FFFFFF").apply {
             setOnClickListener {
                 onReturnToTask()
-                openMainApp()
+                openMainApp("focus")
             }
         }
         coverReturnBtn = primaryBtn
@@ -309,6 +468,7 @@ class FeedOverlayController(
                 onIncorrectMatch()
             }
         }
+        coverIncorrectBtn = incorrectBtn
         root.addView(incorrectBtn)
 
         val endBtn = makeCoverButton("End session", "#FDE8E8", "#991B1B").apply {
@@ -316,7 +476,138 @@ class FeedOverlayController(
                 onEndSession()
             }
         }
+        coverEndBtn = endBtn
         root.addView(endBtn)
+
+        scroll.addView(root)
+        return scroll
+    }
+
+    private fun buildPanicBlackoutView(): ScrollView {
+        val scroll = ScrollView(context).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.parseColor("#050811"))
+        }
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050811"))
+            setPadding(dp(20), dp(42), dp(20), dp(28))
+            isClickable = true
+            isFocusable = true
+        }
+
+        val badge = TextView(context).apply {
+            text = "🛡 INSTANT PANIC SHIELD ACTIVE"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#2A1215"))
+                setStroke(dp(1), Color.parseColor("#EF4444"))
+            }
+        }
+        panicBadgeText = badge
+        root.addView(badge)
+
+        val timer = TextView(context).apply {
+            text = "15:00"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 68f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        panicTimerText = timer
+        root.addView(timer)
+
+        val breath = TextView(context).apply {
+            text = "🫁 Box Breath: Inhale Slowly Through Nose... (4s)"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(16))
+        }
+        panicBreathText = breath
+        root.addView(breath)
+
+        val affCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#10B981"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+        affCard.addView(TextView(context).apply {
+            text = "LOOK AT YOURSELF & SPEAK OUT LOUD:"
+            setTextColor(Color.parseColor("#34D399"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val affBody = TextView(context).apply {
+            text = AutoPanicKeywords.AFFIRMATIONS[0]
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(8), 0, dp(12))
+        }
+        panicAffirmationText = affBody
+        affCard.addView(affBody)
+
+        val nextAffBtn = makeCoverButton("✓ I Spoke This Out Loud — Next Affirmation ➔", "#059669", "#FFFFFF").apply {
+            setOnClickListener {
+                affIndex = (affIndex + 1) % AutoPanicKeywords.AFFIRMATIONS.size
+                panicAffirmationText?.text = AutoPanicKeywords.AFFIRMATIONS[affIndex]
+            }
+        }
+        affCard.addView(nextAffBtn)
+        root.addView(affCard)
+
+        val chalCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B211D"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#065F46"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+        chalCard.addView(TextView(context).apply {
+            text = "IMMEDIATE PHYSICAL RESET"
+            setTextColor(Color.parseColor("#F59E0B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        chalCard.addView(TextView(context).apply {
+            text = "Distraction blocked to protect your focus and dopamine. Put the phone down, do 20 pushups, and drink a glass of cold water."
+            setTextColor(Color.parseColor("#ECFDF5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(6), 0, 0)
+        })
+        root.addView(chalCard)
+
+        val extBtn = makeCoverButton("+5 Minutes Extra Protection", "#1E293B", "#CBD5E1").apply {
+            setOnClickListener { panicExtendCallback?.invoke() }
+        }
+        root.addView(extBtn)
+
+        val openShieldBtn = makeCoverButton("Open Becoming Shield (Timer & Recovery)", "#18181B", "#F59E0B").apply {
+            setOnClickListener { panicOpenShieldCallback?.invoke() }
+        }
+        root.addView(openShieldBtn)
 
         scroll.addView(root)
         return scroll
@@ -342,7 +633,7 @@ class FeedOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            minHeight = dp(52) // >= 48dp touch target
+            minHeight = dp(52)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(14).toFloat()
@@ -356,10 +647,13 @@ class FeedOverlayController(
         }
     }
 
-    private fun openMainApp() {
+    private fun openMainApp(destination: String) {
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
-                action = MainActivity.RETURN_TO_FOCUS
+                if (destination == "focus") {
+                    action = MainActivity.RETURN_TO_FOCUS
+                }
+                putExtra("destination", destination)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(intent)

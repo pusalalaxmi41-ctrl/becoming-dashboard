@@ -1105,6 +1105,9 @@ class PlannerRepository(
                 dao.deleteAllFocusSessions()
                 dao.deleteAllFocusIntervals()
                 dao.deleteAllBedtimeEntries()
+                dao.getBedtimePlan()?.let { plan ->
+                    dao.upsertBedtimePlan(plan.copy(reminderEnabled = false, lastReminderStatus = "Off"))
+                }
                 if (!queueRemoteSyncedDelete) {
                     dao.clearPendingOutbox()
                 }

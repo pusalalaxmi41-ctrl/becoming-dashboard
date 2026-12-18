@@ -51,6 +51,7 @@ import java.util.UUID
 enum class MainTab {
     TODAY,
     FOCUS,
+    SHIELD,
     HISTORY,
     SETTINGS
 }
@@ -100,6 +101,8 @@ data class PlannerUiState(
 class PlannerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val graph = AppRuntimeGraph.get(application)
+    val shield = graph.shield
+    val reminder = graph.reminder
     private val repository: PlannerRepository = graph.repository
 
     private val _selectedTab = MutableStateFlow(MainTab.TODAY)
@@ -274,6 +277,10 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
     fun onAppResumed() {
         val today = graph.dayTracker.refreshToday()
         _isAccessibilityOn.value = checkAccessibilityServiceEnabled(getApplication())
+        shield.refreshSystemStatuses()
+        viewModelScope.launch(Dispatchers.IO) {
+            reminder.refresh(repository.dao.getBedtimePlan(), shield.rules.value)
+        }
         if (graph.sessionCoordinator.session.value?.pauseReason == com.becoming.dashboard.domain.PauseReason.FEED_ACTIVE) {
             // The accessibility adapter ignores our own windows. Leave the feed budget
             // via the existing break transition, then resume only feed-paused sessions.
@@ -719,8 +726,26 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun saveBedtimeSchedule(plannedHm: String, days: Set<Int>, reminderEnabled: Boolean) {
+    fun saveBedtimeSchedule(
+        plannedHm: String,
+        days: Set<Int>,
+        reminderEnabled: Boolean,
+        releaseTime: java.time.LocalTime? = null,
+        blockApps: Boolean? = null
+    ) {
+        if (shield.rules.value.changesPaused(System.currentTimeMillis())) {
+            postMessage("Paused while Protect Panic is active.", isError = true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            if (releaseTime != null || blockApps != null) {
+                shield.update { cur ->
+                    cur.copy(
+                        releaseTime = releaseTime ?: cur.releaseTime,
+                        bedtimeEnabled = blockApps ?: cur.bedtimeEnabled
+                    )
+                }
+            }
             val zoneId = graph.dayTracker.zone.value.id
             repository.saveBedtimePlan(
                 plannedLocalTimeHm = plannedHm,
@@ -729,6 +754,7 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
                 reminderEnabled = reminderEnabled,
                 reminderStatus = if (reminderEnabled) "Scheduled ($zoneId)" else "Off"
             )
+            reminder.refresh(repository.dao.getBedtimePlan(), shield.rules.value)
             postMessage("Saved bedtime schedule ($plannedHm).")
         }
     }
@@ -828,7 +854,9 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
             val zone = DayCalendarEngine.parseZoneOrDefault(newZoneIdStr)
             val prefs = repository.ensureInitialized()
             repository.dao.upsertPreferences(prefs.copy(timeZoneId = zone.id))
+            repository.dao.getBedtimePlan()?.let { repository.dao.upsertBedtimePlan(it.copy(timeZoneId = zone.id)) }
             val newToday = graph.dayTracker.updateZoneProspectively(zone)
+            reminder.refresh(repository.dao.getBedtimePlan(), shield.rules.value)
             refreshWeeklyReviewFor(newToday)
             postMessage("Time zone set to ${zone.id} (historical dates preserved).")
         }
@@ -840,6 +868,10 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
         shadowMode: Boolean,
         coverFlagOn: Boolean = uiState.value.preferences?.feedCoverFeatureFlagEnabled == true
     ) {
+        if (shield.rules.value.changesPaused(System.currentTimeMillis())) {
+            postMessage("Paused while Protect Panic is active.", isError = true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val tokens = buildList {
                 if (reelsOn) add("INSTAGRAM_REELS")
@@ -853,6 +885,8 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
                     feedCoverFeatureFlagEnabled = coverFlagOn
                 )
             )
+            graph.coverEnabled = coverFlagOn
+            graph.shadowMode = shadowMode
             graph.overlayController.isFeedCoverFeatureFlagEnabled = coverFlagOn
             graph.refreshClassifierFromPrefs(tokens, prefs.explicitAppWidePackagesJson)
             postMessage("Updated feed reminder settings.")
@@ -938,6 +972,10 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
     suspend fun buildExportJson(): String = repository.exportBackupJson()
 
     fun importBackupJson(rawJson: String) {
+        if (shield.rules.value.changesPaused(System.currentTimeMillis())) {
+            postMessage("Backup import is disabled while Protect Panic is active.", isError = true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 repository.importBackupJson(rawJson, graph.dayTracker.todayKey.value)
@@ -951,8 +989,16 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteData(deleteLocal: Boolean, deleteSynced: Boolean) {
+        if (shield.rules.value.changesPaused(System.currentTimeMillis())) {
+            postMessage("Data deletion is disabled while Protect Panic is active.", isError = true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             repository.deleteScopedData(deleteLocal = deleteLocal, queueRemoteSyncedDelete = deleteSynced)
+            if (deleteLocal) {
+                shield.clearLocalData()
+                reminder.refresh(repository.dao.getBedtimePlan(), shield.rules.value)
+            }
             refreshWeeklyReviewFor(graph.dayTracker.todayKey.value)
             postMessage("Completed requested data deletion.")
         }

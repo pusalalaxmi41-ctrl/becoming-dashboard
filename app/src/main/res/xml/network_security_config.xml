@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Strict HTTPS everywhere except explicit 127.0.0.1 loopback for transitional read-only WebView recovery -->
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
+    <!-- Cloud endpoints (Supabase) enforce HTTPS in client code; cleartext permitted for local loopback & optional home Wi-Fi laptop sync -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

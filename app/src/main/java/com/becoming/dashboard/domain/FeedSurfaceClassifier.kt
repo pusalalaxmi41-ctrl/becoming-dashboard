@@ -129,8 +129,7 @@ class FeedSurfaceClassifier(
             val hasVerifiedReelsCue = normalizedIds.any {
                 it.contains("clips_viewer") ||
                     it.contains("clips_video_container") ||
-                    it.contains("reel_clips") ||
-                    it.endsWith(":id/clips_tab")
+                    it.contains("reel_clips")
             } || normalizedTabs.any { it == "reels" }
 
             return if (hasVerifiedReelsCue) {
@@ -156,7 +155,7 @@ class FeedSurfaceClassifier(
                     it.contains("watch_while_time_bar") ||
                     it.contains("player_control_play_pause_replay_button") ||
                     it.contains("watch_next_feed")
-            } && normalizedIds.none { it.contains("reel_player") || it.contains("shorts") }
+            }
 
             if (isSearchOrLongFormLesson) {
                 return SurfaceClassification.NotFeed(ClassifierReason.YOUTUBE_SEARCH_OR_LONGFORM_SAFE)

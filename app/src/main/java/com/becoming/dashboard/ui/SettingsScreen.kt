@@ -54,6 +54,7 @@ internal fun SettingsScreen(state: PlannerUiState, vm: PlannerViewModel, show: (
             Panel {
                 when (page) {
                     null -> {
+                        Line("Shield & Auto-Panic", Icons.Outlined.Shield, "Panic, keywords, Reels/Shorts & bedtime") { vm.selectTab(MainTab.SHIELD) }
                         Line("Presets", Icons.Outlined.Timelapse, "${state.presets.size} presets") { page = "Presets" }
                         Line("Feed rules", Icons.Outlined.Shield) { page = "Feed rules" }
                         Line("Permissions", Icons.Outlined.Key, if (state.isFeedAccessibilityEnabled) "Accessibility on" else "Accessibility off") { page = "Permissions" }
@@ -136,12 +137,17 @@ internal fun SettingsScreen(state: PlannerUiState, vm: PlannerViewModel, show: (
                     }
                     "Bedtime & calendar" -> CalendarSettings(state, vm)
                     else -> {
+                        val rules by vm.shield.rules.collectAsState()
+                        val guarded = rules.changesPaused(System.currentTimeMillis())
                         Hint("Journals and voice reflections stay on this device. Feed reminders use screen structure to identify selected feeds.")
                         Hint("Export includes active tasks, routines, check-ins and captures. Sessions, bedtimes and journals are excluded.")
+                        if (guarded) {
+                            Hint("Protect Panic is active: backup import and data deletion are temporarily disabled until Panic ends.")
+                        }
                         Primary("Export data") { export() }
-                        OutlinedButton(restore, Modifier.fillMaxWidth()) { Text("Import backup") }
+                        OutlinedButton(restore, Modifier.fillMaxWidth(), enabled = !guarded) { Text("Import backup") }
                         var confirm by remember { mutableStateOf(false) }
-                        TextButton({ confirm = true }) { Text("Delete data", color = colors.error) }
+                        TextButton({ confirm = true }, enabled = !guarded) { Text("Delete data", color = if (guarded) colors.onSurfaceVariant else colors.error) }
                         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Delete planner data?") },
                             text = { Text("This permanently clears tasks, logs, sessions, captures, bedtimes and private reflections. The export covers only part of this data.") },
                             confirmButton = {

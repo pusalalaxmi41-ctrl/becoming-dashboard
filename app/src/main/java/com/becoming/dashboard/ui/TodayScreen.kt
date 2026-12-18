@@ -41,6 +41,12 @@ internal fun TodayScreen(state: PlannerUiState, vm: PlannerViewModel, show: (Ove
                     }
                     Text(dateLabel(state.todayKey, if (wideText) "EEE, d MMM" else "EEEE, d MMM"), Modifier.semantics { heading() }, style = type.headlineMedium)
                 }
+                TextButton({
+                    vm.shield.startPanic(vm.shield.rules.value.panicMinutes)
+                    vm.selectTab(MainTab.SHIELD)
+                }) {
+                    Text("⚡ Panic", fontWeight = FontWeight.Bold, color = colors.error)
+                }
                 IconButton({ show(Overlay.Inbox) }) {
                     BadgedBox(badge = { if (state.openInboxCount > 0) Badge(containerColor = colors.primary) {
                         Text(state.openInboxCount.toString(), color = colors.onPrimary)

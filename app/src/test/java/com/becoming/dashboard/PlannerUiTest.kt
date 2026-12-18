@@ -31,6 +31,7 @@ class PlannerUiTest {
     // Robolectric resets native SQLite pointers between methods but keeps Kotlin singletons.
     @org.junit.After fun releaseDatabases() {
         val app = graph
+        rule.activity.application.getSharedPreferences("shield_local", android.content.Context.MODE_PRIVATE).edit().clear().commit()
         rule.activityRule.scenario.close()
         app.appScope.cancel()
         androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
@@ -190,5 +191,22 @@ class PlannerUiTest {
         tap("Going to bed")
         await("Logged bedtime")
         await("Correct time")
+    }
+
+    @Test fun shieldPanicAndProtectPanicGuardsSettings() {
+        tap("Shield")
+        await("Guardian Shield & Auto-Panic")
+        // Scroll to Hero Panic Card & start 15m Panic
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Start Panic · 15 min"))
+        tap("Start Panic · 15 min")
+        await("PANIC SHIELD ACTIVE")
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("End Panic early · 30s wait"))
+        tap("End Panic early · 30s wait")
+        await("Keep Panic on")
+        // Verify Settings -> Privacy & data disables Import backup & Delete data while Protect Panic is active
+        tap("Settings")
+        tap("Privacy & data")
+        await("Import backup").assertIsNotEnabled()
+        await("Delete data").assertIsNotEnabled()
     }
 }

@@ -717,14 +717,22 @@ class SessionCoordinator(
         if (monotonicDelta <= 0L) return
 
         val segEndEpoch = maxOf(currentIntervalStartEpochMs + 1L, lastTickEpochMs + monotonicDelta)
-        val newInterval = RecordedSessionInterval(
-            sessionUuid = cur.sessionUuid,
-            deviceId = localDeviceId,
-            kind = kind,
-            reason = currentIntervalReason,
-            startEpochMs = currentIntervalStartEpochMs,
-            endEpochMs = segEndEpoch
-        )
+        val last = cur.intervals.lastOrNull()
+        val segments = if (last != null && last.deviceId == localDeviceId &&
+            last.sessionUuid == cur.sessionUuid && last.kind == kind &&
+            last.reason == currentIntervalReason && last.endEpochMs == currentIntervalStartEpochMs
+        ) {
+            cur.intervals.dropLast(1) + last.copy(endEpochMs = segEndEpoch)
+        } else {
+            cur.intervals + RecordedSessionInterval(
+                sessionUuid = cur.sessionUuid,
+                deviceId = localDeviceId,
+                kind = kind,
+                reason = currentIntervalReason,
+                startEpochMs = currentIntervalStartEpochMs,
+                endEpochMs = segEndEpoch
+            )
+        }
 
         val addedFocus = if (kind == IntervalKind.FOCUSED) monotonicDelta else 0L
         val addedPause = if (kind == IntervalKind.PAUSED) monotonicDelta else 0L
@@ -736,7 +744,7 @@ class SessionCoordinator(
         _session.value = cur.copy(
             focusedElapsedMs = cur.focusedElapsedMs + addedFocus,
             pausedElapsedMs = cur.pausedElapsedMs + addedPause,
-            intervals = cur.intervals + newInterval
+            intervals = segments
         )
     }
 }
