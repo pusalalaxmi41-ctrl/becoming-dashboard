@@ -85,7 +85,6 @@ internal fun SetupSheet(setup: Overlay.Setup, state: PlannerUiState, close: () -
 @Composable
 internal fun FocusScreen(state: PlannerUiState, vm: PlannerViewModel, show: (Overlay) -> Unit) {
     val active = state.activeSession
-    var shield by remember { mutableStateOf(false) }
     val phase = when {
         active == null -> "choose"
         active.isActiveOnDevice -> "timer"
@@ -121,7 +120,7 @@ internal fun FocusScreen(state: PlannerUiState, vm: PlannerViewModel, show: (Ove
             }
             if (screen != "summary") {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    TextButton({ shield = true }, Modifier.weight(1f)) {
+                    TextButton({ vm.selectTab(MainTab.SHIELD) }, Modifier.weight(1f)) {
                         Icon(Icons.Outlined.Shield, null)
                         Text("Shield", Modifier.padding(start = 6.dp))
                     }
@@ -132,13 +131,6 @@ internal fun FocusScreen(state: PlannerUiState, vm: PlannerViewModel, show: (Ove
                 }
             }
         }
-    }
-    if (shield) Sheet("Shield", { shield = false }) {
-        Text("Feed reminders", style = type.titleMedium)
-        Hint("Reels and Shorts share two minutes per session. Only selected feeds count.")
-        active?.let { Hint(feedStatus(it.feedRemindersEnabled, state)) }
-        FeedRules(state, vm)
-        Hint("The older Shield blocker is unavailable in this Android version.")
     }
 }
 
