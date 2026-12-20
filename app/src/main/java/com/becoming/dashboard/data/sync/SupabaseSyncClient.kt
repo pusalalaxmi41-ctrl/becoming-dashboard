@@ -5,6 +5,10 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.becoming.dashboard.domain.DayCalendarEngine
+import com.becoming.dashboard.data.local.BedtimeEntryEntity
+import com.becoming.dashboard.data.local.FocusSessionEntity
+import com.becoming.dashboard.data.local.FocusPresetEntity
 import com.becoming.dashboard.BuildConfig
 import com.becoming.dashboard.data.local.HabitDayCheckInEntity
 import com.becoming.dashboard.data.local.HabitEntity
@@ -13,6 +17,8 @@ import com.becoming.dashboard.data.local.PlannerRepository
 import com.becoming.dashboard.data.local.SyncConflictEntity
 import com.becoming.dashboard.data.local.TaskDayEntryEntity
 import com.becoming.dashboard.data.local.TaskEntity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -218,7 +224,11 @@ class SupabaseSyncClient(
         Result.success(Unit)
     }
 
-    suspend fun syncNow(): SyncRunResult = withContext(Dispatchers.IO) {
+    private val syncMutex = Mutex()
+
+    suspend fun syncNow(): SyncRunResult = syncMutex.withLock { performSync() }
+
+    private suspend fun performSync(): SyncRunResult = withContext(Dispatchers.IO) {
         if (!isCloudConfigured()) {
             return@withContext SyncRunResult.UnconfiguredOrOffline("Cloud sync not configured.")
         }
@@ -234,9 +244,9 @@ class SupabaseSyncClient(
         try {
             val pending = repository.dao.getPendingOutbox()
             var pushedCount = 0
-            if (pending.isNotEmpty()) {
+            for (batch in pending.chunked(50)) {
                 val opsArr = JSONArray()
-                for (op in pending.take(50)) {
+                for (op in batch) {
                     opsArr.put(
                         JSONObject()
                             .put("op_uuid", op.opUuid)
@@ -257,7 +267,7 @@ class SupabaseSyncClient(
                     val r = results.getJSONObject(i)
                     val opUuid = r.getString("op_uuid")
                     val status = r.getString("status")
-                    val matching = pending.find { it.opUuid == opUuid } ?: continue
+                    val matching = batch.find { it.opUuid == opUuid } ?: continue
                     if (status == "APPLIED" || status == "DUPLICATE") {
                         repository.dao.upsertOutbox(matching.copy(status = "APPLIED"))
                         pushedCount++
@@ -282,19 +292,22 @@ class SupabaseSyncClient(
                 }
             }
 
-            val cursor = prefs.getLong("sync_cursor", 0L)
-            val pullRes = callRpc(
-                "sync_pull",
-                JSONObject()
+            var cursor = prefs.getLong("sync_cursor", 0L)
+            var appliedCount = 0
+            do {
+                val pullRes = callRpc("sync_pull", JSONObject()
                     .put("p_device_id", getLocalDeviceId())
                     .put("p_device_credential", deviceSecret)
                     .put("p_since_cursor", cursor)
-                    .put("p_limit", 100)
-            )
-            val nextCursor = pullRes.optLong("next_cursor", cursor)
-            val changes = pullRes.optJSONArray("changes") ?: JSONArray()
-            val appliedCount = applyPulledChanges(changes)
-            prefs.edit().putLong("sync_cursor", nextCursor).apply()
+                    .put("p_limit", 100))
+                val changes = pullRes.getJSONArray("changes")
+                if (changes.length() == 0) break
+                val nextCursor = pullRes.getLong("next_cursor")
+                check(nextCursor > cursor) { "Sync cursor did not advance" }
+                appliedCount += applyPulledChanges(changes)
+                cursor = nextCursor
+                prefs.edit().putLong("sync_cursor", cursor).apply()
+            } while (changes.length() == 100)
 
             val curPrefs = repository.ensureInitialized()
             repository.dao.upsertPreferences(curPrefs.copy(lastSyncEpochMs = System.currentTimeMillis()))
@@ -306,7 +319,7 @@ class SupabaseSyncClient(
         }
     }
 
-    private suspend fun applyPulledChanges(changes: JSONArray): Int {
+    internal suspend fun applyPulledChanges(changes: JSONArray): Int {
         var applied = 0
         val localId = getLocalDeviceId()
         val now = System.currentTimeMillis()
@@ -317,21 +330,24 @@ class SupabaseSyncClient(
             val payload = ch.optJSONObject("payload") ?: continue
             val rev = ch.optLong("revision", 1L)
 
+            val operation = ch.optString("op_type")
             when (entityType) {
                 "task" -> {
                     val uuid = payload.optString("taskUuid")
-                    val title = payload.optString("title")
+                    val existing = repository.dao.getTask(uuid)
+                    val title = payload.optString("title", existing?.title.orEmpty())
                     if (uuid.isNotBlank() && title.isNotBlank()) {
-                        val existing = repository.dao.getTask(uuid)
+                        if (payload.optBoolean("isPriority")) repository.dao.clearAllTaskPriorities()
                         repository.dao.upsertTask(
-                            TaskEntity(
+                            (existing ?: TaskEntity(uuid, title, createdDayKey = payload.optString("createdDayKey",
+                                DayCalendarEngine.dayKeyAt(now, DayCalendarEngine.DEFAULT_ZONE)), createdAtEpochMs = payload.optLong("createdAtEpochMs", now),
+                                updatedAtEpochMs = now)).copy(
                                 taskUuid = uuid,
                                 title = title,
-                                minimumStep = payload.optString("minimumStep", "").takeIf { it.isNotBlank() && it != "null" },
+                                minimumStep = payload.optionalText("minimumStep", existing?.minimumStep),
+                                preferredPresetId = payload.optString("preferredPresetId", existing?.preferredPresetId ?: "preset-work"),
                                 resumeNote = payload.optString("resumeNote", existing?.resumeNote ?: ""),
-                                isPriority = payload.optBoolean("isPriority", existing?.isPriority ?: false),
-                                createdDayKey = existing?.createdDayKey ?: "2026-12-17",
-                                createdAtEpochMs = existing?.createdAtEpochMs ?: now,
+                                isPriority = operation != "ARCHIVE" && payload.optBoolean("isPriority", existing?.isPriority ?: false),
                                 updatedAtEpochMs = now,
                                 archivedAtEpochMs = if (payload.has("archivedAtEpochMs")) payload.optLong("archivedAtEpochMs") else existing?.archivedAtEpochMs,
                                 revision = rev
@@ -361,29 +377,77 @@ class SupabaseSyncClient(
                 }
                 "habit" -> {
                     val hId = payload.optString("habitUuid")
-                    val title = payload.optString("title")
-                    val effDay = payload.optString("effectiveFromDayKey", "2026-12-17")
-                    val daysCsv = payload.optString("daysOfWeekCsv", "0,1,2,3,4,5,6")
+                    val existing = repository.dao.getHabit(hId)
+                    val title = payload.optString("title", existing?.title.orEmpty())
+                    val effDay = payload.optString("effectiveFromDayKey", existing?.createdDayKey ?: DayCalendarEngine.dayKeyAt(now, DayCalendarEngine.DEFAULT_ZONE))
+                    val daysCsv = payload.optString("daysOfWeekCsv", existing?.defaultDaysCsv ?: "0,1,2,3,4,5,6")
                     if (hId.isNotBlank() && title.isNotBlank()) {
-                        val existing = repository.dao.getHabit(hId)
                         repository.dao.upsertHabit(
-                            HabitEntity(
+                            (existing ?: HabitEntity(habitUuid = hId, title = title, createdDayKey = payload.optString("createdDayKey", effDay), updatedAtEpochMs = now)).copy(
                                 habitUuid = hId,
                                 title = title,
-                                category = existing?.category ?: "Personal",
-                                unit = existing?.unit,
-                                targetValue = existing?.targetValue,
-                                minimumStep = existing?.minimumStep,
+                                category = payload.optString("category", existing?.category ?: "Personal"),
+                                unit = payload.optionalText("unit", existing?.unit),
+                                targetValue = if (payload.has("targetValue")) payload.optDouble("targetValue").takeIf { it.isFinite() } else existing?.targetValue,
+                                durationMinutes = if (payload.has("durationMinutes")) payload.optInt("durationMinutes").takeIf { it > 0 } else existing?.durationMinutes,
+                                minimumStep = payload.optionalText("minimumStep", existing?.minimumStep),
                                 defaultDaysCsv = daysCsv,
-                                createdDayKey = existing?.createdDayKey ?: effDay,
                                 archivedDayKey = payload.optString("archivedDayKey", "").takeIf { it.isNotBlank() } ?: existing?.archivedDayKey,
                                 updatedAtEpochMs = now,
                                 revision = rev
                             )
                         )
-                        repository.dao.upsertHabitSchedule(HabitScheduleEntity(hId, effDay, daysCsv, now))
+                        if (operation != "ARCHIVE") repository.dao.upsertHabitSchedule(HabitScheduleEntity(hId, effDay, daysCsv, now))
                         applied++
                     }
+                }
+                "bedtime_entry" -> {
+                    val logged = payload.getLong("loggedBedtimeEpochMs")
+                    val zone = DayCalendarEngine.parseZoneOrDefault(payload.optionalText("timeZoneId", null))
+                    repository.dao.upsertBedtimeEntry(BedtimeEntryEntity(
+                        nightKey = payload.getString("nightKey"),
+                        plannedLocalTimeHm = payload.getString("plannedLocalTimeHm"),
+                        timeZoneId = zone.id, loggedBedtimeEpochMs = logged,
+                        windDownStartedEpochMs = payload.optLong("windDownStartedEpochMs").takeIf { it > 0 },
+                        localOffsetMinutes = payload.optInt("localOffsetMinutes", DayCalendarEngine.localOffsetMinutesAt(logged, zone)),
+                        editHistoryJson = payload.optString("editHistoryJson", "[]"), updatedAtEpochMs = now, revision = rev
+                    ))
+                    applied++
+                }
+                "focus_session" -> {
+                    val focused = payload.getLong("focusedDurationMs")
+                    repository.dao.upsertFocusSession(FocusSessionEntity(
+                        sessionUuid = payload.getString("sessionUuid"), presetId = payload.getString("presetId"),
+                        presetNameSnapshot = payload.getString("presetName"), mode = payload.getString("mode"),
+                        taskTitleSnapshot = payload.getString("taskTitle"), primaryDayKey = payload.getString("primaryDayKey"),
+                        taskUuid = payload.optionalText("taskUuid", null), parentSessionUuid = payload.optionalText("parentSessionUuid", null),
+                        originDeviceId = payload.optString("originDeviceId", ch.optString("origin_device_id")),
+                        feedRemindersEnabled = payload.optBoolean("feedRemindersEnabled"),
+                        resumeNoteSnapshot = payload.optString("resumeNote", ""),
+                        plannedDurationMs = payload.optLong("plannedDurationMs", focused), focusedDurationMs = focused,
+                        pausedDurationMs = payload.optLong("pausedDurationMs"), startedAtEpochMs = payload.optLong("startedAtEpochMs"),
+                        endedAtEpochMs = payload.optLong("endedAtEpochMs"), endState = payload.optString("endState", "COMPLETED").takeIf { it == "ENDED" } ?: "COMPLETED",
+                        resetsLoggedCount = payload.optInt("resetsLoggedCount"), extensionUsed = payload.optBoolean("extensionUsed"),
+                        remainingFeedAllowanceMs = payload.optLong("remainingFeedAllowanceMs"), revision = rev
+                    ))
+                    applied++
+                }
+                "focus_preset" -> {
+                    repository.dao.upsertPreset(FocusPresetEntity(
+                        presetId = payload.getString("presetId"), name = payload.getString("name"),
+                        defaultDurationMinutes = payload.getInt("defaultDurationMinutes").coerceIn(1, 360),
+                        feedRemindersEnabled = payload.getBoolean("feedRemindersEnabled"),
+                        isBuiltIn = payload.optBoolean("isBuiltIn"), isWindDown = payload.optBoolean("isWindDown"),
+                        allowedAppsCsv = payload.optString("allowedAppsCsv", ""), sortOrder = payload.optInt("sortOrder")
+                    ))
+                    applied++
+                }
+                "account_scope" -> if (operation == "DELETE_SYNCED_SCOPE") {
+                    repository.dao.upsertConflict(SyncConflictEntity(
+                        conflictUuid = "scope-reset-${ch.getLong("cursor_seq")}", entityType = entityType,
+                        entityId = ch.getString("entity_id"), localPayloadJson = "{}", serverPayloadJson = payload.toString(),
+                        localUpdatedAtEpochMs = now, serverUpdatedAtEpochMs = payload.optLong("requestedAtEpochMs", now)
+                    ))
                 }
                 "habit_checkin" -> {
                     val hId = payload.optString("habitUuid")
@@ -408,6 +472,9 @@ class SupabaseSyncClient(
         }
         return applied
     }
+
+    private fun JSONObject.optionalText(key: String, fallback: String?): String? =
+        if (!has(key)) fallback else if (isNull(key)) null else getString(key)
 
     private fun callAuthEndpoint(subPath: String, body: JSONObject): JSONObject {
         val endpoint = "${getSupabaseUrl()}$subPath"

@@ -78,6 +78,8 @@ fun ShieldScreen(
     val nextStart = hours?.nextReminder(now, 0, rules.skippedNight)?.atZone(hours.zone)
     val nextLabel = nextStart?.format(DateTimeFormatter.ofPattern("EEE, HH:mm"))
     val nightOn = rules.bedtimeEnabled && night != null && night.toString() != rules.skippedNight
+    val keywordDetection = rules.autoPanic && (rules.chromeEnabled || rules.searchAppsAutoPanicEnabled) &&
+        (rules.builtInKeywordsEnabled || rules.phrases.isNotEmpty() || rules.domains.isNotEmpty())
     val selectedLabels = rules.selected.joinToString { it.label }
     val prefs = state.preferences
 
@@ -100,10 +102,10 @@ fun ShieldScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (rules.autoPanic && (rules.chromeEnabled || rules.searchAppsAutoPanicEnabled)) {
-                            "Auto-Panic Simulator ON · 110+ Built-in + ${rules.phrases.size} Custom Rules"
-                        } else {
-                            "Manual Panic & App Limits"
+                        text = when {
+                            !keywordDetection -> "Automatic keyword Panic is off"
+                            !connected -> "Keyword rules enabled; waiting for Accessibility"
+                            else -> "Keyword detection active"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -116,7 +118,7 @@ fun ShieldScreen(
         }
 
         // 1. Activation & Permissions Banner (prominent whenever Accessibility or Battery needs setup)
-        if (!connected || !batteryUnrestricted) {
+        if (!connected || !batteryUnrestricted || !keywordDetection) {
             item {
                 Surface(
                     color = Color(0xFF231B0E),
@@ -128,20 +130,25 @@ fun ShieldScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = if (!connected) {
-                                "🟢 Step-by-Step: Activate Real-Time Blocker & Auto-Panic"
-                            } else {
-                                "🔋 Allow Background Battery so Shield Never Sleeps"
-                            },
+                            text = "Shield setup",
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFFFBBF24)
                         )
                         Text(
                             text = "1. Accessibility Detector: ${if (connected) "✓ ACTIVE" else "⚠ OFF (Required for Auto-Panic & App Cover)"}\n" +
-                                "2. Background Battery: ${if (batteryUnrestricted) "✓ UNRESTRICTED" else "⚠ Optimized (Tap below to allow)"}",
+                                "2. Background Battery: ${if (batteryUnrestricted) "✓ UNRESTRICTED" else "⚠ Optimized (Tap below to allow)"}\n" +
+                                "3. Automatic keyword Panic: ${if (keywordDetection) "ON" else "OFF"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White
                         )
+                        if (!keywordDetection) {
+                            Button(onClick = {
+                                store.update { current ->
+                                    current.copy(autoPanic = true, chromeEnabled = true,
+                                        searchAppsAutoPanicEnabled = true, builtInKeywordsEnabled = true)
+                                }
+                            }, enabled = !guarded) { Text("Enable automatic keyword detection") }
+                        }
                         if (!connected && Build.VERSION.SDK_INT >= 33) {
                             OutlinedButton(
                                 onClick = {
@@ -207,6 +214,8 @@ fun ShieldScreen(
                 }
             }
         }
+
+        item { PrivateDnsControl(guarded) }
 
         // 2. Hero Panic Card (Manual 5/15/30m + Active Panic Box-Breathing & Protect Panic 30s Early-Exit Guard)
         item {
@@ -443,8 +452,7 @@ fun ShieldScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
-                                store.setBlurShieldEnabled(false)
-                                model.reportActionMessage("AI Image Blur turned OFF")
+                                store.setBlurShieldEnabled(false) { model.reportActionMessage(it) }
                             },
                             modifier = Modifier.weight(1f)
                         ) {
@@ -452,8 +460,7 @@ fun ShieldScreen(
                         }
                         Button(
                             onClick = {
-                                store.setBlurShieldEnabled(true)
-                                model.reportActionMessage("AI Image Blur turned ON")
+                                store.setBlurShieldEnabled(true) { model.reportActionMessage(it) }
                             },
                             modifier = Modifier.weight(1f)
                         ) {
@@ -473,8 +480,8 @@ fun ShieldScreen(
                 rules.phrases.size + rules.domains.size
             RuleSection(
                 icon = Icons.Default.Language,
-                title = "Automatic Panic Simulator & Keywords",
-                summary = if (rules.chromeEnabled || rules.searchAppsAutoPanicEnabled) {
+                title = "Automatic Panic & Keywords",
+                summary = if (keywordDetection) {
                     "ON · $activeCount active triggers · ${if (rules.progressiveEscalationEnabled) "${rules.firstStrikeMinutes}m ➔ ${rules.secondStrikeMinutes}m escalation" else "${rules.panicMinutes}m Panic"}"
                 } else {
                     "Off · tap to configure"

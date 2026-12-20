@@ -28,7 +28,10 @@ class AppRuntimeGraph private constructor(appContext: Context) {
     val clock = SystemMonotonicClock
     val database = GuardianDatabase.getInstance(appContext)
     val privateDatabase = GuardianPrivateDatabase.getInstance(appContext)
-    val repository = PlannerRepository(database, privateDatabase, clock)
+    val shield = ShieldStore(appContext)
+    val repository = PlannerRepository(database, privateDatabase, clock) {
+        shield.rules.value.changesPaused(clock.nowEpochMs())
+    }
     val syncClient = SupabaseSyncClient(appContext, repository)
 
     val dayTracker = ObservableDayTracker(clock, DayCalendarEngine.DEFAULT_ZONE)
@@ -39,7 +42,6 @@ class AppRuntimeGraph private constructor(appContext: Context) {
         classifier = classifier
     )
 
-    val shield = ShieldStore(appContext)
     val reminder = BedtimeReminder(appContext)
 
     @Volatile

@@ -4,7 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Rect
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collect
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -24,7 +27,6 @@ import com.becoming.dashboard.domain.ClassifierReason
 import com.becoming.dashboard.domain.DestinationRules
 import com.becoming.dashboard.domain.EverydayVisit
 import com.becoming.dashboard.domain.SessionTransitionResult
-import com.becoming.dashboard.domain.ShieldRules
 import com.becoming.dashboard.domain.SocialApp
 import com.becoming.dashboard.domain.SurfaceClassification
 import com.becoming.dashboard.domain.WindowStructureObservation
@@ -48,17 +50,19 @@ class GuardianAccessibilityService : AccessibilityService() {
 
     private var visit = EverydayVisit()
     private val handler = Handler(Looper.getMainLooper())
+    private val deferredScan = Runnable { inspectActiveWindow() }
     private val periodicTick = Runnable { inspectActiveWindow() }
 
     private var lastTreeScanElapsed = 0L
     private var lastVisitSaveElapsed = 0L
-    private var lastActiveAppPackage = ""
     private var lastObservedPackage = ""
     private var dismissedFeedPackage: String? = null
     private var showingContentBlock = false
     private var usingFocusFeed = false
     private var feedVisible = false
-    private var breathStep = 0
+    private var panicObserver: Job? = null
+    private var emergencyScreen = false
+    private var panicVisible = false
 
     private val overlay: FeedOverlayController by lazy {
         FeedOverlayController(
@@ -100,7 +104,10 @@ class GuardianAccessibilityService : AccessibilityService() {
             graph.overlayController.attachWindowManager(wm)
         }
         shield.onServiceBoundChanged(true)
-        inspectActiveWindow()
+        panicObserver?.cancel()
+        panicObserver = graph.appScope.launch(Dispatchers.Main.immediate) {
+            shield.rules.map { it.panicUntil }.distinctUntilChanged().collect { inspectActiveWindow() }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -108,16 +115,19 @@ class GuardianAccessibilityService : AccessibilityService() {
         shield.onServiceBoundChanged(true)
 
         val rawEventPkg = event.packageName?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        if (rawEventPkg.isNotEmpty() &&
-            !AutoPanicKeywords.isKeyboardPackage(rawEventPkg) &&
-            !rawEventPkg.contains("systemui") &&
-            rawEventPkg != packageName.lowercase(Locale.ROOT)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            rawEventPkg != packageName && !AutoPanicKeywords.isKeyboardPackage(rawEventPkg)
         ) {
-            lastActiveAppPackage = rawEventPkg
+            emergencyScreen = isEmergencyScreen(rawEventPkg, event.className?.toString().orEmpty())
         }
-
+        if (shield.rules.value.panicUntil > System.currentTimeMillis()) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || !panicVisible
+            ) inspectActiveWindow()
+            return
+        }
         val effectivePkg = if (AutoPanicKeywords.isKeyboardPackage(rawEventPkg)) {
-            lastActiveAppPackage
+            resolveForegroundAppRoot().second
         } else {
             rawEventPkg
         }
@@ -131,11 +141,7 @@ class GuardianAccessibilityService : AccessibilityService() {
         val rules = shield.rules.value
         val nowEpoch = System.currentTimeMillis()
 
-        // =========================================================================
-        // STEP 1 (<0.2ms ZERO-IPC FAST PATH): Direct Typing / Click / Search Inspection
-        // Catches trigger searches in Chrome, Google Search, Pinterest, YouTube, X, & Browsers
-        // even while Gboard soft keyboard is open on top!
-        // =========================================================================
+        // Inspect typing and suggestion events before scheduling a tree traversal.
         val eventType = event.eventType
         val isDirectTextOrClick =
             eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
@@ -143,61 +149,78 @@ class GuardianAccessibilityService : AccessibilityService() {
                 eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
                 eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
 
+        // IMEs and some Chrome versions omit the text event's source. Read only
+        // the focused, recognized search field in the foreground app in that case.
         if (isDirectTextOrClick &&
             nowEpoch >= rules.panicUntil &&
             !shield.isInPostUnlockGracePeriod(nowEpoch) &&
-            (rules.chromeEnabled || rules.searchAppsAutoPanicEnabled) &&
-            AutoPanicKeywords.isSupportedSearchOrBrowserPackage(effectivePkg) &&
-            isSafeToCheckEventAsSearch(event, effectivePkg)
+            AutoPanicKeywords.detectionEnabledFor(effectivePkg, rules)
         ) {
-            val fastBuf = StringBuilder(128)
-            event.text?.forEach { t ->
-                if (t != null) fastBuf.append(t).append(' ')
+            val source = event.source
+            val direct = isSafeSearchSource(source, effectivePkg)
+            val field = when {
+                direct -> source
+                source == null || AutoPanicKeywords.isKeyboardPackage(rawEventPkg) -> {
+                    val root = resolveForegroundAppRoot().first
+                    root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isSafeSearchSource(it, effectivePkg) }
+                }
+                else -> null
             }
-            if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && event.contentDescription != null) {
-                fastBuf.append(event.contentDescription).append(' ')
-            }
-            val fastStr = fastBuf.toString().trim()
-            if (fastStr.length >= 3 && AutoPanicKeywords.matchesSearchQuery(fastStr, rules)) {
-                val activeRoot = resolveForegroundAppRoot().first
-                clearEditableSearchFields(activeRoot)
-                handleMatchedTriggerContent(rules, effectivePkg, "Search / Click Shield")
-                return
+            if (field != null) {
+                val values = if (direct) {
+                    event.text.orEmpty() + listOfNotNull(field.text, event.contentDescription.takeIf {
+                        eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+                    })
+                } else listOfNotNull(field.text)
+                if (values.any { DestinationRules.evaluateAddressOrSearchQuery(it.toString(), rules)?.restricted == true }) {
+                    handleMatchedTriggerContent(effectivePkg, "Search / Click Shield")
+                    clearMatchedField(field, effectivePkg)
+                    return
+                }
             }
         }
 
-        val isWindowSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isWindowSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (!isWindowSwitch && nowElapsed - lastTreeScanElapsed < 180L) {
+        if (!isWindowSwitch && nowElapsed - lastTreeScanElapsed < 16L) {
+            handler.removeCallbacks(deferredScan)
+            handler.postAtTime(deferredScan, SystemClock.uptimeMillis() + 16L - (nowElapsed - lastTreeScanElapsed))
             return
         }
         inspectActiveWindow()
     }
 
-    private fun isSafeToCheckEventAsSearch(event: AccessibilityEvent, effectivePkg: String): Boolean {
-        val isSocialWithChats = effectivePkg.contains("instagram") ||
-            effectivePkg.contains("twitter") ||
-            effectivePkg.contains("facebook") ||
-            effectivePkg.contains("snapchat")
-        if (!isSocialWithChats) return true
+    private fun isSafeSearchSource(src: AccessibilityNodeInfo?, effectivePkg: String): Boolean {
+        if (src == null) return false
+        if (src.packageName?.toString() != effectivePkg || !isSearchField(src)) return false
+        var ancestor = src.parent
+        var depth = 0
+        while (ancestor != null && depth++ < 16) {
+            if (privateContainer(ancestor.viewIdResourceName.orEmpty().lowercase(Locale.ROOT))) return false
+            ancestor = ancestor.parent
+        }
+        return ancestor == null
+    }
 
-        val src = runCatching { event.source }.getOrNull() ?: return false
-        val vid = src.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-        val cls = src.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        val isChatComposer = vid.contains("message") ||
-            vid.contains("chat") ||
-            vid.contains("thread") ||
-            vid.contains("direct") ||
-            vid.contains("comment") ||
-            vid.contains("reply")
-        if (isChatComposer) return false
-        return vid.contains("search") ||
-            vid.contains("query") ||
-            vid.contains("explore") ||
-            (src.isEditable && cls.contains("search"))
+    private fun isSearchField(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return false
+        val id = node.viewIdResourceName.orEmpty().lowercase(Locale.ROOT)
+        if (privateContainer(id)) return false
+        val cls = node.className?.toString().orEmpty().lowercase(Locale.ROOT)
+        if (isSearchSignal(id, cls)) return true
+        if (node.isEditable) {
+            val hint = if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString().orEmpty().lowercase(Locale.ROOT) else ""
+            val desc = node.contentDescription?.toString().orEmpty().lowercase(Locale.ROOT)
+            val meta = "$hint $desc"
+            if (!privateContainer(meta) && listOf("search", "url", "website", "address").any(meta::contains)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun inspectActiveWindow() {
+        handler.removeCallbacks(deferredScan)
         handler.removeCallbacks(periodicTick)
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowInstant = Instant.now()
@@ -208,70 +231,57 @@ class GuardianAccessibilityService : AccessibilityService() {
         val audioMode = getSystemService(AudioManager::class.java)?.mode
         val interactive = getSystemService(PowerManager::class.java)?.isInteractive == true
         val keyguardLocked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
-        if (!interactive || keyguardLocked ||
-            audioMode == AudioManager.MODE_IN_CALL ||
-            audioMode == AudioManager.MODE_IN_COMMUNICATION
+        val rules = shield.rules.value
+        val panicActive = nowEpoch < rules.panicUntil
+        if (!interactive || keyguardLocked || audioMode == AudioManager.MODE_IN_CALL ||
+            audioMode == AudioManager.MODE_RINGTONE || audioMode == AudioManager.MODE_IN_COMMUNICATION || emergencyScreen
         ) {
             clearSurface()
+            if (panicActive) handler.postDelayed(periodicTick, 1000L)
             return
         }
-
+        if (panicActive) {
+            if (!panicVisible) leaveFeed()
+            panicVisible = true
+            showingContentBlock = false
+            overlay.showPanicBlackout(
+                reasonLabel = "Panic Shield active",
+                remainingMs = rules.panicUntil - nowEpoch,
+                breathStep = ((nowElapsed / 1000L) % 16).toInt(),
+                onExtendFiveMinutes = { shield.extendActivePanic(5) },
+                onOpenShield = { leaveForDashboard("shield") }
+            )
+            handler.postDelayed(periodicTick, 1000L)
+            return
+        }
+        if (panicVisible) clearSurface()
         val (root, resolvedPkg) = resolveForegroundAppRoot()
         val pkg = resolvedPkg.lowercase(Locale.ROOT)
         if (pkg.isEmpty() || AutoPanicKeywords.isExcludedSafePackage(pkg)) {
             clearSurface()
             return
         }
-
         if (pkg != lastObservedPackage) {
             dismissedFeedPackage = null
             showingContentBlock = false
             lastObservedPackage = pkg
         }
-
-        val rules = shield.rules.value
         val session = coordinator.session.value
         val inFocus = session?.isActiveOnDevice == true && session.feedRemindersEnabled
         val social = socialByPackage[pkg]
 
-        // 2. Active Panic Check (blocks selected social apps + browsers when fullScreenPanicLock is enabled)
-        if (nowEpoch < rules.panicUntil) {
-            val blockedByPanic = (social != null && social in rules.selected) ||
-                (rules.fullScreenPanicLock && AutoPanicKeywords.isSupportedSearchOrBrowserPackage(pkg))
-            if (blockedByPanic) {
-                leaveFeed()
-                showingContentBlock = false
-                breathStep = (breathStep + 1) % 16
-                overlay.showPanicBlackout(
-                    reasonLabel = "PANIC SHIELD ACTIVE · ${scrubbedSurfaceLabel(pkg)}",
-                    remainingMs = rules.panicUntil - nowEpoch,
-                    breathStep = breathStep,
-                    onExtendFiveMinutes = {
-                        shield.extendActivePanic(5)
-                        inspectActiveWindow()
-                    },
-                    onOpenShield = { leaveForDashboard("shield") }
-                )
-                handler.postDelayed(periodicTick, 1000L)
-                return
-            }
-        }
-
         // 3. Automatic Panic Simulator: Browser URL Bar, Search Bars & Viewport Keyword Check
         val shouldScanTriggers = !shield.isInPostUnlockGracePeriod(nowEpoch) &&
-            (rules.chromeEnabled || rules.searchAppsAutoPanicEnabled) &&
-            AutoPanicKeywords.isSupportedSearchOrBrowserPackage(pkg)
+            AutoPanicKeywords.detectionEnabledFor(pkg, rules)
 
         if (root != null && shouldScanTriggers) {
-            val screenHeight = resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: 2400
-            val searchSb = StringBuilder(256)
+            val searchFields = mutableListOf<AccessibilityNodeInfo>()
+            val searchValues = mutableListOf<String>()
             val viewportSb = StringBuilder(1024)
             val visited = intArrayOf(0)
-            collectWindowSearchAndViewportSignals(root, pkg, screenHeight, searchSb, viewportSb, 0, visited)
+            collectWindowSearchAndViewportSignals(root, pkg, searchFields, searchValues, viewportSb, 0, visited)
 
-            val searchStr = searchSb.toString().trim()
-            val searchMatched = searchStr.isNotEmpty() &&
-                (DestinationRules.evaluateAddressOrSearchQuery(searchStr, rules)?.restricted == true)
+            val searchMatched = searchValues.any { DestinationRules.evaluateAddressOrSearchQuery(it, rules)?.restricted == true }
 
             val viewportStr = viewportSb.toString().trim()
             val viewportMatched = !searchMatched &&
@@ -279,12 +289,11 @@ class GuardianAccessibilityService : AccessibilityService() {
                 AutoPanicKeywords.matchesViewportContent(viewportStr, pkg, rules)
 
             if (searchMatched || viewportMatched) {
-                clearEditableSearchFields(root)
                 handleMatchedTriggerContent(
-                    rules = rules,
                     effectivePkg = pkg,
                     reasonCategory = if (searchMatched) "Search Bar Shield" else "Restricted Content Shield"
                 )
+                if (searchMatched) searchFields.forEach { clearMatchedField(it, pkg) }
                 return
             }
         }
@@ -386,10 +395,8 @@ class GuardianAccessibilityService : AccessibilityService() {
         if (activeRoot != null &&
             activePkg.isNotEmpty() &&
             !AutoPanicKeywords.isKeyboardPackage(activePkg) &&
-            !activePkg.contains("systemui") &&
-            activePkg != packageName.lowercase(Locale.ROOT)
+            !activePkg.contains("systemui") && !isSidebarPackage(activePkg)
         ) {
-            lastActiveAppPackage = activePkg
             return activeRoot to activePkg
         }
 
@@ -407,69 +414,46 @@ class GuardianAccessibilityService : AccessibilityService() {
                 if (wPkg.isNotEmpty() &&
                     !AutoPanicKeywords.isKeyboardPackage(wPkg) &&
                     !wPkg.contains("systemui") &&
-                    !wPkg.contains("launcher") &&
-                    wPkg != packageName.lowercase(Locale.ROOT)
+                    !isSidebarPackage(wPkg)
                 ) {
-                    lastActiveAppPackage = wPkg
                     return wRoot to wPkg
                 }
             }
         }
 
-        return activeRoot to lastActiveAppPackage
+        return activeRoot to activePkg
     }
 
     private fun collectWindowSearchAndViewportSignals(
         node: AccessibilityNodeInfo?,
         pkgName: String,
-        screenHeight: Int,
-        searchBarSb: StringBuilder,
+        searchFields: MutableList<AccessibilityNodeInfo>,
+        searchValues: MutableList<String>,
         viewportSb: StringBuilder,
         depth: Int,
         visitedCount: IntArray
     ) {
         if (node == null || depth > 8 || visitedCount[0] > 75 || !node.isVisibleToUser) return
         val nodePkg = node.packageName?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        if (nodePkg == packageName.lowercase(Locale.ROOT)) return
+        if (nodePkg != pkgName) return
         visitedCount[0]++
 
         val viewId = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-        val isChatNode = viewId.contains("message") ||
-            viewId.contains("chat") ||
-            viewId.contains("thread") ||
-            viewId.contains("direct")
-        if (isChatNode) return
+        if (privateContainer(viewId)) return
 
-        val textCs = node.text
-        val descCs = node.contentDescription
-        if (!node.isPassword && (textCs != null || descCs != null)) {
-            val cls = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
-            var isSearchNode = node.isEditable ||
-                cls.contains("edittext") ||
-                cls.contains("autocomplete") ||
-                cls.contains("search") ||
-                viewId.contains("url_bar") ||
-                viewId.contains("omnibox") ||
-                viewId.contains("search") ||
-                viewId.contains("query") ||
-                viewId.contains("url") ||
-                viewId.contains("suggestion") ||
-                viewId.contains("typeahead")
-
-            if (!isSearchNode && (pkgName.contains("pinterest") || pkgName.contains("chrome") || pkgName.contains("googlequicksearchbox"))) {
-                val bounds = Rect()
-                node.getBoundsInScreen(bounds)
-                if (bounds.top >= 0 && bounds.bottom in 1..(screenHeight * 0.18f).toInt()) {
-                    isSearchNode = true
-                }
-            }
-
+        val isSearchNode = isSearchField(node)
+        val viewportAllowed = AutoPanicKeywords.isBrowserPackage(pkgName) ||
+            pkgName.contains("youtube") || pkgName.contains("pinterest")
+        if (!node.isPassword && (isSearchNode || viewportAllowed && !node.isEditable)) {
+            if (isSearchNode && node.isEditable) searchFields.add(node)
+            val textCs = node.text
+            val descCs = node.contentDescription
             if (textCs != null) {
-                if (isSearchNode && searchBarSb.length < 400) searchBarSb.append(textCs).append(' ')
+                if (isSearchNode) searchValues.add(textCs.take(4096).toString())
                 if (viewportSb.length < 1800) viewportSb.append(textCs).append(' ')
             }
             if (descCs != null) {
-                if (isSearchNode && searchBarSb.length < 400) searchBarSb.append(descCs).append(' ')
+                if (isSearchNode) searchValues.add(descCs.take(4096).toString())
                 if (viewportSb.length < 1800) viewportSb.append(descCs).append(' ')
             }
         }
@@ -480,8 +464,8 @@ class GuardianAccessibilityService : AccessibilityService() {
             collectWindowSearchAndViewportSignals(
                 node.getChild(i),
                 pkgName,
-                screenHeight,
-                searchBarSb,
+                searchFields,
+                searchValues,
                 viewportSb,
                 depth + 1,
                 visitedCount
@@ -489,44 +473,25 @@ class GuardianAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun clearEditableSearchFields(node: AccessibilityNodeInfo?, depth: Int = 0) {
-        if (node == null || depth > 7) return
+    private fun clearMatchedField(node: AccessibilityNodeInfo?, pkg: String) {
+        if (node == null || !node.isEditable || node.packageName?.toString() != pkg || !isSearchField(node)) return
+        if (DestinationRules.evaluateAddressOrSearchQuery(node.text?.toString().orEmpty(), shield.rules.value)?.restricted != true) return
         runCatching {
-            if (node.isEditable && !node.isPassword) {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                }
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            }
-            val count = node.childCount
-            for (i in 0 until count) {
-                clearEditableSearchFields(node.getChild(i), depth + 1)
-            }
+            val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "") }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }
     }
 
-    private fun handleMatchedTriggerContent(rules: ShieldRules, effectivePkg: String, reasonCategory: String) {
+    private fun handleMatchedTriggerContent(effectivePkg: String, reasonCategory: String) {
         leaveFeed()
         vibrateBrief()
         val surface = scrubbedSurfaceLabel(effectivePkg)
         val startedPanic = shield.triggerAutoPanicIncident("$reasonCategory ($surface)")
-        performGlobalAction(GLOBAL_ACTION_BACK)
 
         val updatedRules = shield.rules.value
         val now = System.currentTimeMillis()
         if (startedPanic || now < updatedRules.panicUntil) {
-            showingContentBlock = false
-            overlay.showPanicBlackout(
-                reasonLabel = "$reasonCategory · $surface",
-                remainingMs = (updatedRules.panicUntil - now).coerceAtLeast(60_000L),
-                breathStep = breathStep,
-                onExtendFiveMinutes = {
-                    shield.extendActivePanic(5)
-                    inspectActiveWindow()
-                },
-                onOpenShield = { leaveForDashboard("shield") }
-            )
-            handler.postDelayed(periodicTick, 1000L)
+            inspectActiveWindow()
         } else {
             showingContentBlock = true
             overlay.showBlock(
@@ -613,6 +578,8 @@ class GuardianAccessibilityService : AccessibilityService() {
     }
 
     private fun clearSurface() {
+        panicVisible = false
+        handler.removeCallbacks(deferredScan)
         handler.removeCallbacks(periodicTick)
         leaveFeed()
         showingContentBlock = false
@@ -646,6 +613,7 @@ class GuardianAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        panicObserver?.cancel()
         shield.onServiceBoundChanged(false)
         clearSurface()
         return super.onUnbind(intent)
@@ -656,8 +624,31 @@ class GuardianAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        panicObserver?.cancel()
         shield.onServiceBoundChanged(false)
         clearSurface()
         super.onDestroy()
     }
 }
+
+
+internal fun isEmergencyScreen(pkg: String, cls: String): Boolean {
+    val systemDialer = pkg in setOf("com.android.phone", "com.android.dialer", "com.google.android.dialer",
+        "com.android.emergency", "com.android.systemui", "com.samsung.android.dialer", "com.samsung.android.app.telephonyui")
+    return systemDialer && cls.contains("emergency", ignoreCase = true)
+}
+
+internal fun isSearchSignal(id: String, cls: String): Boolean {
+    if (privateContainer(id)) return false
+    val fieldId = id.substringAfterLast('/')
+    return listOf("url_bar", "urlbar", "toolbarurl", "toolbar_url", "location_bar", "address_bar", "omnibox", "search_box",
+        "search_bar", "search_edit", "search_input", "search_src_text", "search_field", "query", "suggestion",
+        "typeahead").any(fieldId::contains) || fieldId == "search" ||
+        cls.contains("searchview")
+}
+
+private fun isSidebarPackage(pkg: String): Boolean =
+    pkg.contains("sidebar") || pkg.contains("edgepanel") || pkg.contains("cocktailbar")
+
+private val privateFieldTokens = listOf("message", "chat", "thread", "direct", "comment", "reply", "password")
+private fun privateContainer(id: String): Boolean = privateFieldTokens.any(id::contains)

@@ -23,6 +23,51 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [34], qualifiers = "w320dp-h568dp-mdpi")
 class FeedOverlayUiTest {
+    @Test fun panicRefreshKeepsOneWindowAndLosingItCancelsEarlyExit() {
+        val context = RuntimeEnvironment.getApplication()
+        val shield = com.becoming.dashboard.platform.AppRuntimeGraph.get(context).shield
+        shield.update { it.copy(protectPanic = true, laptopSyncEnabled = false) }
+        shield.startPanic(5)
+        var adds = 0
+        var removes = 0
+        lateinit var view: ViewGroup
+        val window = Proxy.newProxyInstance(WindowManager::class.java.classLoader, arrayOf(WindowManager::class.java)) { _, method, args ->
+            when (method.name) {
+                "addView" -> {
+                    adds++
+                    view = args[0] as ViewGroup
+                    val layout = args[1] as WindowManager.LayoutParams
+                    assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, layout.type)
+                    assertEquals(-1, layout.height)
+                    assertEquals(-1, layout.width)
+                }
+                "removeViewImmediate" -> removes++
+            }
+            null
+        } as WindowManager
+        val overlay = FeedOverlayController(context, {}, {}, {}, {}, {})
+        overlay.attachWindowManager(window)
+        fun show() = overlay.showPanicBlackout("Manual", 300000, 0, { shield.extendActivePanic() }, {})
+        fun control(label: String): TextView {
+            val root = view.getChildAt(0) as ViewGroup
+            return (0 until root.childCount).mapNotNull { root.getChildAt(it) as? TextView }
+                .single { it.text.startsWith(label) }
+        }
+        show()
+        control("End Panic early").performClick()
+        repeat(25) { show() }
+        assertEquals(1, adds)
+        assertEquals(0, removes)
+        assertFalse(control("Confirm in").isEnabled)
+        control("Keep Panic on").performClick()
+        control("End Panic early").performClick()
+        overlay.clearAll()
+        show()
+        assertTrue(control("End Panic early").isEnabled)
+        assertEquals(2, adds)
+        assertEquals(1, removes)
+    }
+
     @Test fun confirmedFeedWarningAndOptInCover() {
         val context = RuntimeEnvironment.getApplication()
         Settings.Global.putFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)

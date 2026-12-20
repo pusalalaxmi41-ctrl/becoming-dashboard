@@ -41,8 +41,8 @@ android {
         applicationId = "com.becoming.dashboard"
         minSdk = 24
         targetSdk = (project.findProperty("targetSdk")?.toString()?.toIntOrNull()) ?: 34
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.2.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

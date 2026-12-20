@@ -4,8 +4,6 @@ import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.os.PowerManager
 import android.os.SystemClock
-import android.provider.Settings
-import android.text.TextUtils
 import com.becoming.dashboard.GuardianMonitorService
 import com.becoming.dashboard.data.local.BedtimePlanEntity
 import com.becoming.dashboard.domain.PanicExitRequest
@@ -37,9 +35,6 @@ class ShieldStore(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("shield_local", Context.MODE_PRIVATE)
     private val legacyPrefs = appContext.getSharedPreferences("guardian_prefs", Context.MODE_PRIVATE)
     private val packageId = appContext.packageName
-
-    @Volatile
-    private var serviceBound = false
 
     @Volatile
     private var lastAutoTriggerMs = 0L
@@ -100,7 +95,7 @@ class ShieldStore(private val appContext: Context) {
     private val mutableRules = MutableStateFlow(loadInitialRules())
     val rules = mutableRules.asStateFlow()
 
-    val connected = MutableStateFlow(isAccessibilityEnabledInSystem())
+    val connected = MutableStateFlow(false)
     val batteryUnrestricted = MutableStateFlow(isBatteryOptimizationIgnored())
     val plan = MutableStateFlow<BedtimePlanEntity?>(null)
 
@@ -108,12 +103,10 @@ class ShieldStore(private val appContext: Context) {
     val uninstallBlocked = MutableStateFlow<Boolean?>(null)
 
     fun onServiceBoundChanged(bound: Boolean) {
-        serviceBound = bound
-        connected.value = bound || isAccessibilityEnabledInSystem()
+        connected.value = bound
     }
 
     fun refreshSystemStatuses() {
-        connected.value = serviceBound || isAccessibilityEnabledInSystem()
         batteryUnrestricted.value = isBatteryOptimizationIgnored()
         refreshUninstallStatus()
     }
@@ -123,14 +116,6 @@ class ShieldStore(private val appContext: Context) {
             devicePolicy?.isUninstallBlocked(null, packageId)
         }.getOrNull()
     }
-
-    private fun isAccessibilityEnabledInSystem(): Boolean = runCatching {
-        val enabled = Settings.Secure.getString(
-            appContext.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        )
-        !TextUtils.isEmpty(enabled) && enabled.contains(packageId)
-    }.getOrDefault(false)
 
     private fun isBatteryOptimizationIgnored(): Boolean = runCatching {
         val pm = appContext.getSystemService(PowerManager::class.java)
@@ -177,6 +162,10 @@ class ShieldStore(private val appContext: Context) {
 
     private fun save(next: ShieldRules) {
         if (next == mutableRules.value) return
+        val now = System.currentTimeMillis()
+        if (next.panicUntil > now && mutableRules.value.panicUntil <= now) {
+            prefs.edit().putLong("panicStartedEpochMs", now).apply()
+        }
         persistToPrefs(next)
         mutableRules.value = next
     }
@@ -202,7 +191,7 @@ class ShieldStore(private val appContext: Context) {
     fun extendActivePanic(extraMinutes: Int = 5) {
         val now = System.currentTimeMillis()
         val current = mutableRules.value
-        if (current.panicUntil <= 0L) return
+        if (current.panicUntil <= now) return
         val next = current.extendPanic(now, extraMinutes)
         save(next)
         GuardianMonitorService.startIfSessionActive(appContext)
@@ -235,7 +224,8 @@ class ShieldStore(private val appContext: Context) {
 
     fun isInPostUnlockGracePeriod(now: Long = System.currentTimeMillis()): Boolean {
         val lastUnlock = prefs.getLong("lastUnlockEpochMs", 0L)
-        return now - lastUnlock in 0L..6_000L
+        val lastEnd = maxOf(lastUnlock, mutableRules.value.panicUntil.takeIf { it <= now } ?: 0L)
+        return lastEnd > 0L && now - lastEnd in 0L until 6_000L
     }
 
     @Synchronized
@@ -264,45 +254,76 @@ class ShieldStore(private val appContext: Context) {
         save(mutableRules.value.copy(floatingPetEnabled = enabled))
     }
 
+    private val blurCommands = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     @Synchronized
-    fun setBlurShieldEnabled(enabled: Boolean) {
-        save(mutableRules.value.copy(blurShieldEnabled = enabled))
-        val cur = mutableRules.value
-        if (cur.laptopSyncEnabled) {
-            Thread {
-                runCatching {
-                    val action = if (enabled) "blur_on" else "blur_off"
-                    val base = cur.laptopBaseUrl.trimEnd('/')
-                    val conn = URL("$base/api/phone-command?action=$action").openConnection() as HttpURLConnection
-                    conn.requestMethod = "GET"
+    fun setBlurShieldEnabled(enabled: Boolean, report: (String) -> Unit = {}) {
+        val current = mutableRules.value
+        if (current.changesPaused(System.currentTimeMillis())) {
+            report("Protect Panic is active")
+            return
+        }
+        val state = if (enabled) "ON" else "OFF"
+        if (!current.laptopSyncEnabled) {
+            save(current.copy(blurShieldEnabled = enabled))
+            report("Local blur setting $state")
+            return
+        }
+        val base = current.laptopBaseUrl.trimEnd('/')
+        blurCommands.execute {
+            val result = runCatching {
+                val action = if (enabled) "blur_on" else "blur_off"
+                val conn = URL("$base/api/phone-command?action=$action").openConnection() as HttpURLConnection
+                try {
+                    conn.instanceFollowRedirects = false
                     conn.connectTimeout = 2000
                     conn.readTimeout = 2000
                     conn.responseCode
+                } finally {
                     conn.disconnect()
                 }
-            }.start()
+            }.getOrNull()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                synchronized(this) {
+                    val latest = mutableRules.value
+                    if (latest.laptopSyncEnabled && latest.laptopBaseUrl.trimEnd('/') == base) {
+                        when (result) {
+                            200 -> {
+                                save(latest.copy(blurShieldEnabled = enabled))
+                                report("Laptop blur turned $state")
+                            }
+                            403 -> report("Laptop declined remote blur control")
+                            else -> report("Laptop blur change could not be confirmed")
+                        }
+                    }
+                }
+            }
         }
     }
 
     @Synchronized
-    fun applyLaptopSyncUnlockIfNew(token: Long) {
-        if (token <= 0L) return
-        val lastSeen = prefs.getLong("lastRemoteUnlockToken", 0L)
-        if (token != lastSeen) {
-            val now = System.currentTimeMillis()
-            val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
-            prefs.edit()
-                .putLong("lastRemoteUnlockToken", token)
-                .putLong("lastUnlockEpochMs", now)
-                .apply()
-            save(
-                mutableRules.value.copy(
-                    panicUntil = 0L,
-                    autoStrikeCount = 0,
-                    lastTriggerSummary = "[$timeStr] Remotely unlocked from paired laptop"
-                )
-            )
+    fun applyLaptopSyncUnlockIfNew(token: Long, sourceBaseUrl: String) {
+        val current = mutableRules.value
+        val now = System.currentTimeMillis()
+        if (!current.laptopSyncEnabled || current.laptopBaseUrl.trimEnd('/') != sourceBaseUrl.trimEnd('/')) return
+        if (current.panicUntil <= now) return
+        val started = prefs.getLong("panicStartedEpochMs", 0L)
+        if (started == 0L) {
+            // A lock carried over from an older version has no trustworthy start timestamp.
+            prefs.edit().putLong("panicStartedEpochMs", now).apply()
+            return
         }
+        if (token !in started..now || token <= prefs.getLong("lastRemoteUnlockToken", 0L)) return
+        val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
+        prefs.edit()
+            .putLong("lastRemoteUnlockToken", token)
+            .putLong("lastUnlockEpochMs", now)
+            .apply()
+        save(current.copy(
+            panicUntil = 0L,
+            autoStrikeCount = 0,
+            lastTriggerSummary = "[$timeStr] Remotely unlocked from paired laptop"
+        ))
     }
 
     private fun notifyLaptopPanicIfEnabled(minutes: Int, scrubbedReason: String) {

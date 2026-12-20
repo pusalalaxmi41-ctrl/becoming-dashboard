@@ -119,6 +119,24 @@ class PlannerUiTest {
         await("Your inbox is clear. Ideas you save with Quick Capture appear here.")
     }
 
+    @Test fun protectedPanicRejectsRepositoryImportAndDeletion() {
+        val task = runBlocking { graph.repository.saveTask(title = "Keep this task", dayKey = day) }
+        graph.shield.update { it.copy(protectPanic = true) }
+        graph.shield.startPanic(5)
+        runBlocking {
+            val repository = graph.repository
+            val pendingBefore = repository.dao.getPendingOutbox()
+            val backup = """{"tasks":[{"taskUuid":"blocked-import","title":"Injected"}]}"""
+            val importFailure = runCatching { repository.importBackupJson(backup, day) }.exceptionOrNull()
+            val deleteFailure = runCatching { repository.deleteScopedData(true, true) }.exceptionOrNull()
+            org.junit.Assert.assertTrue(importFailure is IllegalStateException)
+            org.junit.Assert.assertTrue(deleteFailure is IllegalStateException)
+            org.junit.Assert.assertNull(repository.dao.getTask("blocked-import"))
+            org.junit.Assert.assertNotNull(repository.dao.getTask(task.taskUuid))
+            org.junit.Assert.assertEquals(pendingBefore, repository.dao.getPendingOutbox())
+        }
+    }
+
     @Test @Config(qualifiers = "w320dp-h568dp-night-mdpi")
     fun fitnessSmallDarkLargeType() {
         RuntimeEnvironment.setFontScale(1.6f)

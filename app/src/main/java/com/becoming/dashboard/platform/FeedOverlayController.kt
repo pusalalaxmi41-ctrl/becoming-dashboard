@@ -9,6 +9,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
+import com.becoming.dashboard.domain.PanicExitRequest
 import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
@@ -59,7 +61,24 @@ class FeedOverlayController(
     private var panicBreathText: TextView? = null
     private var panicAffirmationText: TextView? = null
     private var panicExtendCallback: (() -> Unit)? = null
-    private var panicOpenShieldCallback: (() -> Unit)? = null
+    private val shield by lazy { AppRuntimeGraph.get(context).shield }
+    private var exitRequest: PanicExitRequest? = null
+    private var exitButton: Button? = null
+    private var cancelExitButton: Button? = null
+
+    private fun refreshExitControls() {
+        val rules = shield.rules.value
+        if (exitRequest?.deadline != rules.panicUntil) exitRequest = null
+        val wait = exitRequest?.secondsLeft(SystemClock.elapsedRealtime())
+        exitButton?.text = when {
+            wait == null && rules.protectPanic -> "End Panic early · 30s wait"
+            wait == null -> "End Panic"
+            wait > 0 -> "Confirm in ${wait}s"
+            else -> "Confirm end Panic"
+        }
+        exitButton?.isEnabled = wait == null || wait == 0L
+        cancelExitButton?.visibility = if (wait == null) View.GONE else View.VISIBLE
+    }
     private var affIndex = 0
     private var isPanicAttached = false
 
@@ -68,25 +87,29 @@ class FeedOverlayController(
     @Volatile
     var isFeedCoverFeatureFlagEnabled: Boolean = false
 
+    private fun onMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action() else mainHandler.post(action)
+    }
+
     fun attachWindowManager(wm: WindowManager) {
         windowManager = wm
     }
 
     fun render(snapshot: ActiveSessionSnapshot?) {
-        mainHandler.post {
+        onMain {
             renderOnMainThread(snapshot)
         }
     }
 
     fun renderEverydayFeed(feed: FeedAllowanceSnapshot?, coverEnabled: Boolean) {
-        mainHandler.post {
-            val wm = windowManager ?: return@post
+        onMain {
+            val wm = windowManager ?: return@onMain
             detachPanic()
             if (feed == null || (!feed.shouldShowPill && !feed.shouldShowCover)) {
                 detachPill()
                 detachCover()
                 lastAnnouncedThresholdSec = -1
-                return@post
+                return@onMain
             }
             val remSec = ((feed.remainingAllowanceMs + 999L) / 1000L).toInt().coerceAtLeast(0)
             if (feed.shouldShowPill || (feed.shouldShowCover && !coverEnabled)) {
@@ -128,8 +151,8 @@ class FeedOverlayController(
         onOpenShield: () -> Unit,
         onChromeBack: () -> Unit
     ) {
-        mainHandler.post {
-            val wm = windowManager ?: return@post
+        onMain {
+            val wm = windowManager ?: return@onMain
             detachPill()
             detachPanic()
             ensureCoverAttached(wm, dark)
@@ -154,12 +177,12 @@ class FeedOverlayController(
         onExtendFiveMinutes: () -> Unit,
         onOpenShield: () -> Unit
     ) {
-        mainHandler.post {
-            val wm = windowManager ?: return@post
+        onMain {
+            val wm = windowManager ?: return@onMain
             detachPill()
             detachCover()
             panicExtendCallback = onExtendFiveMinutes
-            panicOpenShieldCallback = onOpenShield
+
             ensurePanicAttached(wm)
 
             val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1000L
@@ -177,11 +200,12 @@ class FeedOverlayController(
                 "🫁 Box Breath: Stay Grounded... (${secLeft}s)"
             )
             panicBreathText?.text = phases[phase]
+            refreshExitControls()
         }
     }
 
     fun clearAll() {
-        mainHandler.post {
+        onMain {
             detachPill()
             detachCover()
             detachPanic()
@@ -353,6 +377,7 @@ class FeedOverlayController(
     }
 
     private fun detachPanic() {
+        exitRequest = null
         if (isPanicAttached && panicOverlayView != null) {
             runCatching { windowManager?.removeViewImmediate(panicOverlayView) }
             isPanicAttached = false
@@ -604,10 +629,26 @@ class FeedOverlayController(
         }
         root.addView(extBtn)
 
-        val openShieldBtn = makeCoverButton("Open Becoming Shield (Timer & Recovery)", "#18181B", "#F59E0B").apply {
-            setOnClickListener { panicOpenShieldCallback?.invoke() }
+        exitButton = makeCoverButton("End Panic", "#18181B", "#F59E0B").apply {
+            setOnClickListener {
+                val rules = shield.rules.value
+                if (rules.changesPaused(System.currentTimeMillis()) && exitRequest == null) {
+                    exitRequest = PanicExitRequest(rules.panicUntil, SystemClock.elapsedRealtime())
+                } else {
+                    shield.endPanic(exitRequest)
+                    exitRequest = null
+                }
+                refreshExitControls()
+            }
+            root.addView(this)
         }
-        root.addView(openShieldBtn)
+        cancelExitButton = makeCoverButton("Keep Panic on", "#18181B", "#FFFFFF").apply {
+            setOnClickListener {
+                exitRequest = null
+                refreshExitControls()
+            }
+            root.addView(this)
+        }
 
         scroll.addView(root)
         return scroll

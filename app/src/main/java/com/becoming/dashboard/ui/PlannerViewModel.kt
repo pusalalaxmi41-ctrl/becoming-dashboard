@@ -994,7 +994,12 @@ class PlannerViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            repository.deleteScopedData(deleteLocal = deleteLocal, queueRemoteSyncedDelete = deleteSynced)
+            try {
+                repository.deleteScopedData(deleteLocal = deleteLocal, queueRemoteSyncedDelete = deleteSynced)
+            } catch (e: IllegalStateException) {
+                postMessage(e.message ?: "Data deletion failed.", isError = true)
+                return@launch
+            }
             if (deleteLocal) {
                 shield.clearLocalData()
                 reminder.refresh(repository.dao.getBedtimePlan(), shield.rules.value)

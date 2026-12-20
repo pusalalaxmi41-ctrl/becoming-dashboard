@@ -309,10 +309,11 @@ object AutoPanicKeywords {
     private val BROWSER_TOKENS = listOf(
         "com.android.chrome", "chrome", "emmx", "brave", "firefox", "opera", "sbrowser",
         "vivo.browser", "browser", "duckduckgo", "ucmobile", "vivaldi", "kiwi", "yandex",
-        "bing", "googlequicksearchbox", "velvet", "webview"
+        "webview"
     )
 
     private val SEARCH_APP_TOKENS = listOf(
+        "googlequicksearchbox", "velvet", "bing",
         "pinterest", "youtube", "twitter", "instagram", "reddit", "snapchat", "facebook",
         "tiktok", "musically"
     )
@@ -373,6 +374,11 @@ object AutoPanicKeywords {
         return BROWSER_TOKENS.any { p.contains(it) }
     }
 
+    fun detectionEnabledFor(pkg: String, rules: ShieldRules): Boolean {
+        if (!isSupportedSearchOrBrowserPackage(pkg)) return false
+        return if (isBrowserPackage(pkg)) rules.chromeEnabled else rules.searchAppsAutoPanicEnabled
+    }
+
     fun isSupportedSearchOrBrowserPackage(pkg: String): Boolean {
         val p = pkg.lowercase(Locale.ROOT)
         if (isExcludedSafePackage(p)) return false
@@ -429,7 +435,7 @@ object AutoPanicKeywords {
         }
         if (BLOCKER_NOTICE_PHRASES.any { lower.contains(it) }) return true
 
-        val isPinterest = pkg.contains("pinterest") || lower.contains("pinterest")
+        val isPinterest = pkg.contains("pinterest")
         val requiredMatches = if (isPinterest) 1 else 2
 
         val matched = linkedSetOf<String>()

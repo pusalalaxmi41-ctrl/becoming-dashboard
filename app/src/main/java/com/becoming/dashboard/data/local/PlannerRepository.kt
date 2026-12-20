@@ -26,7 +26,8 @@ import java.util.UUID
 class PlannerRepository(
     private val db: GuardianDatabase,
     private val privateDb: GuardianPrivateDatabase,
-    private val clock: MonotonicClock
+    private val clock: MonotonicClock,
+    private val changesPaused: () -> Boolean
 ) {
     val dao: PlannerDao get() = db.plannerDao()
     val privateDao: PrivateDataDao get() = privateDb.privateDao()
@@ -121,7 +122,15 @@ class PlannerRepository(
             allowedAppsCsv = allowedAppsPackages.joinToString(","),
             sortOrder = existing?.sortOrder ?: (existingList.size + 1)
         )
-        dao.upsertPreset(entity)
+        db.withTransaction {
+            dao.upsertPreset(entity)
+            enqueueOutbox("focus_preset", entity.presetId, 0L, "UPSERT", JSONObject()
+                .put("presetId", entity.presetId).put("name", entity.name)
+                .put("defaultDurationMinutes", entity.defaultDurationMinutes)
+                .put("feedRemindersEnabled", entity.feedRemindersEnabled)
+                .put("isWindDown", entity.isWindDown).put("isBuiltIn", entity.isBuiltIn)
+                .put("allowedAppsCsv", entity.allowedAppsCsv).put("sortOrder", entity.sortOrder))
+        }
         return mapEntityToPreset(entity)
     }
 
@@ -174,6 +183,9 @@ class PlannerRepository(
                 payload = JSONObject()
                     .put("taskUuid", saved.taskUuid)
                     .put("title", saved.title)
+                    .put("createdDayKey", saved.createdDayKey)
+                    .put("createdAtEpochMs", saved.createdAtEpochMs)
+                    .put("preferredPresetId", saved.preferredPresetId)
                     .put("minimumStep", saved.minimumStep ?: JSONObject.NULL)
                     .put("resumeNote", saved.resumeNote)
                     .put("isPriority", saved.isPriority)
@@ -336,6 +348,12 @@ class PlannerRepository(
                 payload = JSONObject()
                     .put("habitUuid", uuid)
                     .put("title", saved.title)
+                    .put("category", saved.category)
+                    .put("unit", saved.unit ?: JSONObject.NULL)
+                    .put("targetValue", saved.targetValue ?: JSONObject.NULL)
+                    .put("minimumStep", saved.minimumStep ?: JSONObject.NULL)
+                    .put("durationMinutes", saved.durationMinutes ?: JSONObject.NULL)
+                    .put("createdDayKey", saved.createdDayKey)
                     .put("effectiveFromDayKey", effectiveFromDayKey)
                     .put("daysOfWeekCsv", daysCsv)
             )
@@ -706,6 +724,19 @@ class PlannerRepository(
                     .put("taskTitle", sessionEntity.taskTitleSnapshot)
                     .put("focusedDurationMs", sessionEntity.focusedDurationMs)
                     .put("primaryDayKey", sessionEntity.primaryDayKey)
+                    .put("startedAtEpochMs", sessionEntity.startedAtEpochMs)
+                    .put("endedAtEpochMs", sessionEntity.endedAtEpochMs)
+                    .put("endState", sessionEntity.endState)
+                    .put("originDeviceId", sessionEntity.originDeviceId)
+                    .put("plannedDurationMs", sessionEntity.plannedDurationMs)
+                    .put("pausedDurationMs", sessionEntity.pausedDurationMs)
+                    .put("feedRemindersEnabled", sessionEntity.feedRemindersEnabled)
+                    .put("resetsLoggedCount", sessionEntity.resetsLoggedCount)
+                    .put("extensionUsed", sessionEntity.extensionUsed)
+                    .put("remainingFeedAllowanceMs", sessionEntity.remainingFeedAllowanceMs)
+                    .put("taskUuid", sessionEntity.taskUuid)
+                    .put("parentSessionUuid", sessionEntity.parentSessionUuid)
+                    .put("resumeNote", sessionEntity.resumeNoteSnapshot)
             )
             sessionEntity
         }
@@ -778,6 +809,10 @@ class PlannerRepository(
                     .put("nightKey", nightKey)
                     .put("loggedBedtimeEpochMs", loggedEpochMs)
                     .put("plannedLocalTimeHm", saved.plannedLocalTimeHm)
+                    .put("timeZoneId", saved.timeZoneId)
+                    .put("localOffsetMinutes", saved.localOffsetMinutes)
+                    .put("windDownStartedEpochMs", saved.windDownStartedEpochMs)
+                    .put("editHistoryJson", saved.editHistoryJson)
             )
             saved
         }
@@ -1005,6 +1040,7 @@ class PlannerRepository(
     }
 
     suspend fun importBackupJson(rawJson: String, fallbackTodayKey: String): Int {
+        requireDataChangesAllowed()
         val trimmed = rawJson.trim()
         // Support both native v40 backup format AND legacy Becoming v1/v2 JSON exports!
         val root = JSONObject(trimmed)
@@ -1019,6 +1055,7 @@ class PlannerRepository(
         var importedCount = 0
         val now = clock.nowEpochMs()
         db.withTransaction {
+            requireDataChangesAllowed()
             val tasksArr = root.optJSONArray("tasks") ?: JSONArray()
             for (i in 0 until tasksArr.length()) {
                 val t = tasksArr.optJSONObject(i) ?: continue
@@ -1084,8 +1121,13 @@ class PlannerRepository(
         return importedCount
     }
 
+    private fun requireDataChangesAllowed() {
+        check(!changesPaused()) { "Data changes are disabled while Protect Panic is active." }
+    }
+
     suspend fun deleteScopedData(deleteLocal: Boolean, queueRemoteSyncedDelete: Boolean) {
         db.withTransaction {
+            requireDataChangesAllowed()
             if (queueRemoteSyncedDelete) {
                 enqueueOutbox(
                     entityType = "account_scope",

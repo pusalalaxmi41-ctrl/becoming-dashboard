@@ -96,56 +96,58 @@ fun PersonalDashboardApp(
         }
         Box(Modifier.fillMaxSize()) {
             Scaffold(
-                snackbarHost = { SnackbarHost(snack) },
                 bottomBar = {
-                    Surface(color = colors.surface) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .selectableGroup()
-                                .padding(vertical = 6.dp)
-                        ) {
-                            MainTab.entries.forEach { dest ->
-                                val (title, icon) = when (dest) {
-                                    MainTab.TODAY -> "Today" to Icons.Outlined.Today
-                                    MainTab.FOCUS -> "Focus" to Icons.Outlined.Timelapse
-                                    MainTab.SHIELD -> "Shield" to Icons.Outlined.Shield
-                                    MainTab.HISTORY -> "History" to Icons.Outlined.History
-                                    MainTab.SETTINGS -> "Settings" to Icons.Outlined.Settings
-                                }
-                                val selected = tab == dest
-                                Column(
-                                    Modifier
-                                        .weight(1f)
-                                        .selectable(selected, role = Role.Tab) { viewModel.selectTab(dest) }
-                                        .heightIn(min = 60.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .size(44.dp, 32.dp)
-                                            .background(
-                                                if (selected) colors.primaryContainer else colors.surface,
-                                                CircleShape
-                                            ),
-                                        Alignment.Center
-                                    ) {
-                                        Icon(
-                                            icon,
-                                            if (wideText) title else null,
-                                            tint = if (selected) colors.primary else colors.onSurfaceVariant
-                                        )
+                    Column {
+                        SnackbarHost(snack)
+                        Surface(color = colors.surface) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .selectableGroup()
+                                    .padding(vertical = 6.dp)
+                            ) {
+                                MainTab.entries.forEach { dest ->
+                                    val (title, icon) = when (dest) {
+                                        MainTab.TODAY -> "Today" to Icons.Outlined.Today
+                                        MainTab.FOCUS -> "Focus" to Icons.Outlined.Timelapse
+                                        MainTab.SHIELD -> "Shield" to Icons.Outlined.Shield
+                                        MainTab.HISTORY -> "History" to Icons.Outlined.History
+                                        MainTab.SETTINGS -> "Settings" to Icons.Outlined.Settings
                                     }
-                                    if (!wideText) {
-                                        Text(
-                                            title,
-                                            style = type.labelMedium,
-                                            maxLines = 1,
-                                            textAlign = TextAlign.Center,
-                                            color = if (selected) colors.primary else colors.onSurfaceVariant
-                                        )
+                                    val selected = tab == dest
+                                    Column(
+                                        Modifier
+                                            .weight(1f)
+                                            .selectable(selected, role = Role.Tab) { viewModel.selectTab(dest) }
+                                            .heightIn(min = 60.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(44.dp, 32.dp)
+                                                .background(
+                                                    if (selected) colors.primaryContainer else colors.surface,
+                                                    CircleShape
+                                                ),
+                                            Alignment.Center
+                                        ) {
+                                            Icon(
+                                                icon,
+                                                if (wideText) title else null,
+                                                tint = if (selected) colors.primary else colors.onSurfaceVariant
+                                            )
+                                        }
+                                        if (!wideText) {
+                                            Text(
+                                                title,
+                                                style = type.labelMedium,
+                                                maxLines = 1,
+                                                textAlign = TextAlign.Center,
+                                                color = if (selected) colors.primary else colors.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                 }
                             }

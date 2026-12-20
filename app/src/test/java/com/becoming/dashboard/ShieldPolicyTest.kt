@@ -226,4 +226,73 @@ class ShieldPolicyTest {
         assertEquals(1, strikeReset.autoStrikeCount)
         assertEquals(tAfter13h + 15 * 60_000L, strikeReset.panicUntil)
     }
+
+    @Test fun privateComposersAndGenericEditableNodesAreNeverSearchSignals() {
+        for (id in listOf("dm_message_search", "direct_thread", "search_reply", "comment", "password", "body")) {
+            assertFalse(id, isSearchSignal(id, "android.widget.edittext"))
+        }
+        for (id in listOf("url_bar", "search_box", "omnibox_suggestion_text", "address_bar")) {
+            assertTrue(id, isSearchSignal(id, "android.widget.edittext"))
+        }
+    }
+
+    @Test fun aBrowserMentionOfPinterestDoesNotLowerTheViewportThreshold() {
+        val config = rules.copy(phrases = setOf("trigger one", "trigger two"))
+        val page = "Pinterest trigger one"
+        assertFalse(AutoPanicKeywords.matchesViewportContent(page, "com.android.chrome", config))
+        assertTrue(AutoPanicKeywords.matchesViewportContent(page, "com.pinterest", config))
+        assertTrue(AutoPanicKeywords.matchesViewportContent("$page trigger two", "com.android.chrome", config))
+    }
+
+    @Test fun browserAndSearchSwitchesControlOnlyTheirOwnSurfaces() {
+        val browsers = rules.copy(chromeEnabled = true, searchAppsAutoPanicEnabled = false)
+        val searches = rules.copy(chromeEnabled = false, searchAppsAutoPanicEnabled = true)
+        for (pkg in listOf("com.google.android.googlequicksearchbox", "com.google.android.youtube", "com.instagram.android")) {
+            assertTrue(pkg, AutoPanicKeywords.detectionEnabledFor(pkg, searches))
+            assertFalse(pkg, AutoPanicKeywords.detectionEnabledFor(pkg, browsers))
+        }
+        assertFalse(AutoPanicKeywords.detectionEnabledFor("com.android.chrome", searches))
+        assertTrue(AutoPanicKeywords.detectionEnabledFor("com.android.chrome", browsers))
+        assertFalse(AutoPanicKeywords.detectionEnabledFor("com.whatsapp", searches))
+    }
+
+    @Test fun googleSearchPackageNameDoesNotTurnResultsIntoSearchFields() {
+        val prefix = "com.google.android.googlequicksearchbox:id/"
+        assertFalse(isSearchSignal(prefix + "search_result_title", "android.widget.textview"))
+        assertFalse(isSearchSignal(prefix + "description", "android.widget.textview"))
+        assertTrue(isSearchSignal(prefix + "search_box", "android.widget.edittext"))
+        assertTrue(isSearchSignal("org.mozilla.firefox:id/mozac_browser_toolbar_url_view", "android.widget.edittext"))
+    }
+
+    @Test fun emergencyScreenRequiresPhonePackageAndEmergencyClass() {
+        assertTrue(isEmergencyScreen("com.android.phone", "com.android.phone.EmergencyDialer"))
+        assertFalse(isEmergencyScreen("com.android.dialer", "DialtactsActivity"))
+        assertFalse(isEmergencyScreen("com.example.app", "EmergencyDialer"))
+    }
+
+    @Test fun subFiftyMillisecondDetectionLatencyAndBurstDeduplication() {
+        val prod = ShieldRules.productionPhoneDefaults().copy(
+            domains = setOf("blocked.example.org"),
+            phrases = setOf("custom relapse phrase")
+        )
+        // Warm up once, then measure 50 evaluations across URLs, space-separated searches, and viewports
+        DestinationRules.evaluateAddressOrSearchQuery("warmup safe query", prod)
+        val startNanos = System.nanoTime()
+        repeat(50) {
+            assertTrue(DestinationRules.evaluateAddressOrSearchQuery("https://sub.blocked.example.org/page", prod)!!.restricted)
+            assertTrue(DestinationRules.evaluateAddressOrSearchQuery("girl full body pose", prod)!!.restricted)
+            assertFalse(DestinationRules.evaluateAddressOrSearchQuery("jetpack compose stateflow tutorial", prod)!!.restricted)
+            assertTrue(AutoPanicKeywords.matchesViewportContent("bikini swimsuit haul", "com.android.chrome", prod))
+        }
+        val avgMs = (System.nanoTime() - startNanos) / 1_000_000.0 / 50.0
+        assertTrue("Expected <50ms per evaluation batch, actual=${avgMs}ms", avgMs < 50.0)
+
+        // Burst events while Panic is already active must NOT increment strike count
+        val t0 = fridayStart.toEpochMilli()
+        val locked = prod.triggerAutoPanicStrike(t0, "Search Bar Shield (Chrome)", "23:00:00")
+        assertEquals(1, locked.autoStrikeCount)
+        val burst = locked.triggerAutoPanicStrike(t0 + 200L, "Search Bar Shield (Chrome)", "23:00:00")
+        assertEquals(1, burst.autoStrikeCount)
+        assertEquals(locked.panicUntil, burst.panicUntil)
+    }
 }

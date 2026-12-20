@@ -90,7 +90,9 @@ class GuardianMonitorService : Service() {
                 conn.requestMethod = "GET"
                 conn.connectTimeout = 1200
                 conn.readTimeout = 1200
-                if (conn.responseCode == 200) {
+                conn.instanceFollowRedirects = false
+                try {
+                    if (conn.responseCode != 200) return@runCatching
                     var lastSync: String? = null
                     BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                         var line = reader.readLine()
@@ -104,12 +106,13 @@ class GuardianMonitorService : Service() {
                         if (part.startsWith("UNLOCK=")) {
                             val token = part.substringAfter("UNLOCK=").trim().toLongOrNull() ?: 0L
                             if (token > 0L) {
-                                graph.shield.applyLaptopSyncUnlockIfNew(token)
+                                graph.shield.applyLaptopSyncUnlockIfNew(token, baseUrl)
                             }
                         }
                     }
+                } finally {
+                    conn.disconnect()
                 }
-                conn.disconnect()
             }
         }.start()
     }
